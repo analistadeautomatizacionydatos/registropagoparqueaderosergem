@@ -939,7 +939,7 @@ def vista_admin(user):
         render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log)
 
     # --------------------------------------------------------------------------
-    # TAB 2: PROCESAR PAGOS (BUZÓN / SUBIDA + CRUCE MÚLTIPLE + ANTIDUPLICADOS)
+    # TAB 2: PROCESAR PAGOS (BUZÓN / SUBIDA + TIPO DE MOVIMIENTO + ANTIDUPLICADOS)
     # --------------------------------------------------------------------------
     with t_pagos:
         if st.session_state.ultimo_whatsapp:
@@ -1027,7 +1027,7 @@ def vista_admin(user):
                 placa_m = m_info["PLACA_ASIGNADA"]
                 cel_m = m_info["CELULAR"] if "CELULAR" in m_info else ""
 
-                # Cruce múltiple de recibos pendientes (preselecciona el primero si existe)
+                # Buscar recibos pendientes de ese mensajero
                 opciones_vinc = []
                 mapa_rec = {}
                 if not df_rec.empty:
@@ -1040,12 +1040,29 @@ def vista_admin(user):
                         opciones_vinc.append(lbl)
                         mapa_rec[lbl] = r
 
-                sel_vincs = st.multiselect(
-                    "Cruzar con uno o varios recibos pendientes (déjalo vacío si es ANTICIPO GENERAL):",
-                    options=opciones_vinc,
-                    default=opciones_vinc[:1] if opciones_vinc else [],
-                    key=f"pago_vinc_{k_suf}"
+                # Selector explícito de Tipo de Movimiento
+                idx_tipo_def = 0 if opciones_vinc else 1
+                tipo_mov = st.radio(
+                    "Tipo de movimiento:",
+                    ["Pago de recibo(s) pendiente(s)", "Anticipo / Adelanto"],
+                    index=idx_tipo_def,
+                    horizontal=True,
+                    key=f"tipo_mov_{k_suf}_{placa_m}"
                 )
+
+                sel_vincs = []
+                if tipo_mov == "Pago de recibo(s) pendiente(s)":
+                    if opciones_vinc:
+                        sel_vincs = st.multiselect(
+                            "Selecciona uno o varios recibos pendientes a cruzar:",
+                            options=opciones_vinc,
+                            default=opciones_vinc[:1],
+                            key=f"pago_vinc_{k_suf}_{placa_m}"
+                        )
+                    else:
+                        st.info("ℹ️ Este mensajero no tiene recibos pendientes por pagar. El movimiento se registrará automáticamente como **ANTICIPO GENERAL**.")
+                else:
+                    st.info("ℹ️ Este movimiento se registrará como **ANTICIPO GENERAL** (adelanto a favor del mensajero).")
 
                 c1, c2 = st.columns(2)
                 val_tr = c1.number_input("Valor Transferido ($ COP)", min_value=0, step=500, value=int(datos_tr["valor"]), key=f"pago_val_{k_suf}")
