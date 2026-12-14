@@ -1,17 +1,15 @@
 import io
 import re
 import uuid
+import base64
 from datetime import datetime, date
 import numpy as np
 import pandas as pd
+import requests
 import cv2
 import pytesseract
 from PIL import Image
 import streamlit as st
-import gspread
-from google.oauth2.service_account import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
 
 # ==============================================================================
 # CONFIGURACIÓN DE PÁGINA E IDENTIDAD VISUAL SERGEM
@@ -25,13 +23,6 @@ st.set_page_config(
 
 st.markdown("""
     <style>
-    .main-header {
-        display: flex;
-        align-items: center;
-        padding-bottom: 10px;
-        border-bottom: 2px solid #E30613;
-        margin-bottom: 20px;
-    }
     .stButton>button {
         border-radius: 8px;
         font-weight: 600;
@@ -42,41 +33,61 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# ==============================================================================
-# CONEXIÓN A GOOGLE SHEETS Y GOOGLE DRIVE
-# ==============================================================================
-SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive"
-]
+APPS_SCRIPT_URL = st.secrets["APPS_SCRIPT_URL"]
 
-@st.cache_resource
-def get_google_clients():
-    creds_dict = dict(st.secrets["gcp_service_account"])
-    creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
-    gc = gspread.authorize(creds)
-    drive_service = build("drive", "v3", credentials=creds)
-    sheet = gc.open_by_key(st.secrets["SPREADSHEET_ID"])
-    return sheet, drive_service
-
+# ==============================================================================
+# CONEXIÓN CON GOOGLE APPS SCRIPT (SHEETS + DRIVE)
+# ==============================================================================
 def cargar_hoja(nombre_hoja):
-    sheet, _ = get_google_clients()
-    ws = sheet.worksheet(nombre_hoja)
-    data = ws.get_all_records()
-    return pd.DataFrame(data), ws
+    resp = requests.get(APPS_SCRIPT_URL, params={"hoja": nombre_hoja}, timeout=30)
+    resp.raise_for_status()
+    data_json = resp.json()
+    if not data_json.get("ok"):
+        st.error(f"Error leyendo {nombre_hoja}: {data_json.get('error')}")
+        return pd.DataFrame()
+    filas = data_json.get("data", [])
+    if len(filas) <= 1:
+        return pd.DataFrame(columns=filas[0] if filas else [])
+    return pd.DataFrame(filas[1:], columns=filas[0])
 
-def subir_imagen_drive(image_bytes, filename):
-    _, drive_service = get_google_clients()
-    folder_id = st.secrets["DRIVE_FOLDER_ID"]
-    file_metadata = {"name": filename, "parents": [folder_id]}
-    media = MediaIoBaseUpload(io.BytesIO(image_bytes), mimetype="image/jpeg", resumable=True)
-    uploaded = drive_service.files().create(
-        body=file_metadata,
-        media_body=media,
-        fields="id, webViewLink",
-        supportsAllDrives=True
-    ).execute()
-    return uploaded.get("webViewLink", "")
+def cargar_matriz_raw(nombre_hoja):
+    resp = requests.get(APPS_SCRIPT_URL, params={"hoja": nombre_hoja}, timeout=30)
+    resp.raise_for_status()
+    data_json = resp.json()
+    return data_json.get("data", []) if data_json.get("ok") else []
+
+def subir_soporte_drive(file_bytes, filename, tipo="recibo", mime_type="image/jpeg"):
+    payload = {
+        "accion": "subir_soporte",
+        "tipo": tipo,  # "recibo" o "transferencia"
+        "nombre_archivo": filename,
+        "mime_type": mime_type,
+        "archivo_base64": base64.b64encode(file_bytes).decode("utf-8")
+    }
+    resp = requests.post(APPS_SCRIPT_URL, json=payload, timeout=45)
+    resp.raise_for_status()
+    res = resp.json()
+    if not res.get("ok"):
+        raise RuntimeError(res.get("error", "Error subiendo archivo a Drive"))
+    return res.get("url", "")
+
+def agregar_fila_sheet(hoja, fila):
+    payload = {"accion": "agregar_fila", "hoja": hoja, "fila": fila}
+    resp = requests.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    resp.raise_for_status()
+    res = resp.json()
+    if not res.get("ok"):
+        raise RuntimeError(res.get("error", "Error guardando en Google Sheets"))
+
+def actualizar_estado_recibo(id_registro, nuevo_estado):
+    payload = {
+        "accion": "actualizar_estado",
+        "id_registro": str(id_registro),
+        "nuevo_estado": nuevo_estado
+    }
+    resp = requests.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    resp.raise_for_status()
+    return resp.json().get("ok", False)
 
 def obtener_quincena(fecha_dt):
     q = "1Q" if fecha_dt.day <= 15 else "2Q"
@@ -97,17 +108,15 @@ def analizar_recibo(image_bytes):
         "cufe": "",
         "placa_recibo": "",
         "qr_detectado": False,
-        "calidad_ok": False,
-        "texto_ocr": ""
+        "calidad_ok": False
     }
 
-    # 1. Intentar leer Código QR DIAN con OpenCV
+    # 1. Lector QR DIAN con OpenCV
     detector = cv2.QRCodeDetector()
     qr_data, _, _ = detector.detectAndDecode(img_bgr)
 
     if qr_data:
         resultado["qr_detectado"] = True
-        # Extraer campos típicos del QR de Factura Electrónica DIAN
         m_fac = re.search(r"NumFac[:=]\s*([A-Z0-9\-]+)", qr_data, re.IGNORECASE)
         m_fec = re.search(r"FecFac[:=]\s*(\d{4}-\d{2}-\d{2})", qr_data, re.IGNORECASE)
         m_val = re.search(r"ValTolFac[:=]\s*([\d\.]+)", qr_data, re.IGNORECASE)
@@ -118,16 +127,15 @@ def analizar_recibo(image_bytes):
         if m_val: resultado["valor"] = int(float(m_val.group(1)))
         if m_cufe: resultado["cufe"] = m_cufe.group(1).strip()
 
-    # 2. Preprocesamiento + OCR (Tesseract) para Placa y respaldo de datos
+    # 2. Preprocesamiento + OCR Tesseract para Placa y respaldo
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     gray = cv2.GaussianBlur(gray, (3, 3), 0)
     thresh = cv2.adaptiveThreshold(
         gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 15, 8
     )
     texto = pytesseract.image_to_string(thresh, lang="spa+eng", config="--psm 6")
-    resultado["texto_ocr"] = texto
 
-    # Buscar placa (Carros: ABC123 | Motos: ABC12D) después de 'Placa' o 'Prepago'
+    # Placa después de 'Placa' o 'Prepago' (Carros ABC123 / Motos ABC12D)
     m_placa_ctx = re.search(r"(?:Placa|Prepago)\s*[:\-]?\s*([A-Z]{3}\d{2}[A-Z0-9])", texto, re.IGNORECASE)
     if m_placa_ctx:
         resultado["placa_recibo"] = m_placa_ctx.group(1).upper()
@@ -136,13 +144,11 @@ def analizar_recibo(image_bytes):
         if m_placa_gen:
             resultado["placa_recibo"] = m_placa_gen.group(1)
 
-    # Respaldo de Número de Factura (ej. VID-61269) si el QR no lo dio
     if not resultado["n_factura"]:
         m_vid = re.search(r"\b(VID-\d+)\b", texto, re.IGNORECASE)
         if m_vid:
             resultado["n_factura"] = m_vid.group(1).upper()
 
-    # Respaldo de Valor Total si el QR no lo dio
     if resultado["valor"] == 0:
         m_tot = re.search(r"TOTAL\s*[:$]?\s*\$?\s*([\d\.,]+)", texto, re.IGNORECASE)
         if m_tot:
@@ -150,13 +156,11 @@ def analizar_recibo(image_bytes):
             if val_limpio.isdigit():
                 resultado["valor"] = int(val_limpio)
 
-    # Respaldo de CUFE por texto si el QR no se leyó
     if not resultado["cufe"]:
         m_cufe_txt = re.search(r"\b([a-f0-9]{64,96})\b", texto.replace("\n", "").replace(" ", ""))
         if m_cufe_txt:
             resultado["cufe"] = m_cufe_txt.group(1)
 
-    # Validar calidad mínima (si leyó QR o al menos Valor + Placa/Factura)
     if resultado["qr_detectado"] or (resultado["valor"] > 0 and (resultado["placa_recibo"] or resultado["n_factura"])):
         resultado["calidad_ok"] = True
 
@@ -179,20 +183,21 @@ def mostrar_login():
             submit = st.form_submit_button("Ingresar", use_container_width=True, type="primary")
 
             if submit:
-                df_users, _ = cargar_hoja("USUARIOS")
-                df_users["USUARIO"] = df_users["USUARIO"].astype(str).str.strip().str.upper()
-                df_users["CONTRASEÑA"] = df_users["CONTRASEÑA"].astype(str).str.strip()
-
-                match = df_users[
-                    (df_users["USUARIO"] == usuario.upper()) &
-                    (df_users["CONTRASEÑA"] == password) &
-                    (df_users["ESTADO"].str.upper() == "ACTIVO")
-                ]
-                if not match.empty:
-                    st.session_state.user = match.iloc[0].to_dict()
-                    st.rerun()
-                else:
-                    st.error("Usuario o contraseña incorrectos, o cuenta inactiva.")
+                with st.spinner("Validando credenciales..."):
+                    df_users = cargar_hoja("USUARIOS")
+                if not df_users.empty:
+                    df_users["USUARIO"] = df_users["USUARIO"].astype(str).str.strip().str.upper()
+                    df_users["CONTRASEÑA"] = df_users["CONTRASEÑA"].astype(str).str.strip()
+                    match = df_users[
+                        (df_users["USUARIO"] == usuario.upper()) &
+                        (df_users["CONTRASEÑA"] == password) &
+                        (df_users["ESTADO"].astype(str).str.upper() == "ACTIVO")
+                    ]
+                    if not match.empty:
+                        st.session_state.user = match.iloc[0].to_dict()
+                        st.rerun()
+                    else:
+                        st.error("Usuario o contraseña incorrectos, o cuenta inactiva.")
 
 # ==============================================================================
 # VISTA MENSAJERO
@@ -220,7 +225,7 @@ def vista_mensajero(user):
                     datos = analizar_recibo(img_bytes)
 
                 if not datos["calidad_ok"]:
-                    st.error("❌ La foto está borrosa o incompleta. No se pudo leer el QR ni los datos mínimos. Por favor tómala de nuevo con mejor luz.")
+                    st.error("❌ La foto está borrosa o incompleta. No se pudo leer el QR ni los datos mínimos. Tómala de nuevo con mejor luz.")
                 else:
                     if datos["qr_detectado"]:
                         st.success("✅ Código QR DIAN leído correctamente.")
@@ -239,17 +244,16 @@ def vista_mensajero(user):
                             if valor <= 0 or not n_fac:
                                 st.error("El valor debe ser mayor a 0 y debe tener número de factura.")
                             else:
-                                df_rec, ws_rec = cargar_hoja("REGISTRO_RECIBOS")
-                                # Validación antifraude de duplicados (CUFE o N° Factura)
-                                dup_cufe = (datos["cufe"] != "") and (not df_rec.empty) and (datos["cufe"] in df_rec["CUFE"].astype(str).values)
-                                dup_fac = (not df_rec.empty) and (n_fac in df_rec["N_FACTURA"].astype(str).values)
+                                with st.spinner("Validando duplicados y guardando en Drive..."):
+                                    df_rec = cargar_hoja("REGISTRO_RECIBOS")
+                                    dup_cufe = (datos["cufe"] != "") and (not df_rec.empty) and (datos["cufe"] in df_rec["CUFE"].astype(str).values)
+                                    dup_fac = (not df_rec.empty) and (n_fac in df_rec["N_FACTURA"].astype(str).values)
 
-                                if dup_cufe or dup_fac:
-                                    st.error(f"🚫 DUPLICADO DETECTADO: La factura {n_fac} ya fue registrada anteriormente.")
-                                else:
-                                    with st.spinner("Guardando foto en Drive y registrando en Sheets..."):
+                                    if dup_cufe or dup_fac:
+                                        st.error(f"🚫 DUPLICADO DETECTADO: La factura {n_fac} ya fue registrada anteriormente.")
+                                    else:
                                         nombre_archivo = f"{f_recibo.strftime('%Y%m%d')}_{user['PLACA_ASIGNADA']}_{n_fac}_{valor}.jpg"
-                                        link_drive = subir_imagen_drive(img_bytes, nombre_archivo)
+                                        link_drive = subir_soporte_drive(img_bytes, nombre_archivo, tipo="recibo", mime_type="image/jpeg")
 
                                         estado_aud = "APROBADO" if placa_leida == str(user["PLACA_ASIGNADA"]).upper() else "REVISION MANUAL"
                                         if estado_aud == "REVISION MANUAL":
@@ -271,12 +275,12 @@ def vista_mensajero(user):
                                             estado_aud,
                                             obs
                                         ]
-                                        ws_rec.append_row(nueva_fila, value_input_option="USER_ENTERED")
+                                        agregar_fila_sheet("REGISTRO_RECIBOS", nueva_fila)
                                         st.success("✅ ¡Recibo registrado con éxito!")
                                         st.balloons()
 
     with tab2:
-        df_rec, _ = cargar_hoja("REGISTRO_RECIBOS")
+        df_rec = cargar_hoja("REGISTRO_RECIBOS")
         if not df_rec.empty:
             mis_recibos = df_rec[df_rec["USUARIO"].astype(str).str.upper() == str(user["USUARIO"]).upper()]
             st.dataframe(
@@ -295,18 +299,15 @@ def vista_admin(user):
     t1, t2, t3 = st.tabs(["📊 Liquidación Quincenal", "🔍 Auditoría de Recibos", "💸 Registrar Consignación"])
 
     with t1:
-        sheet, _ = get_google_clients()
-        ws_liq = sheet.worksheet("LIQUIDACION_QUINCENAL")
-        valores = ws_liq.get_all_values()
+        valores = cargar_matriz_raw("LIQUIDACION_QUINCENAL")
         if len(valores) > 4:
-            headers = valores[3]
-            df_liq = pd.DataFrame(valores[4:], columns=headers)
+            df_liq = pd.DataFrame(valores[4:], columns=valores[3])
             st.dataframe(df_liq, use_container_width=True, height=550)
             csv = df_liq.to_csv(index=False).encode("utf-8-sig")
             st.download_button("⬇️ Descargar Liquidación (CSV)", csv, "liquidacion_envigado.csv", "text/csv")
 
     with t2:
-        df_rec, ws_rec = cargar_hoja("REGISTRO_RECIBOS")
+        df_rec = cargar_hoja("REGISTRO_RECIBOS")
         if df_rec.empty:
             st.info("No hay recibos registrados todavía.")
         else:
@@ -323,38 +324,45 @@ def vista_admin(user):
                 id_sel = c1.selectbox("ID Registro", df_rec["ID_REGISTRO"].tolist())
                 nuevo_est = c2.selectbox("Nuevo Estado", ["APROBADO", "RECHAZADO", "REVISION MANUAL"])
                 if c3.button("Actualizar Estado", type="primary"):
-                    cell = ws_rec.find(str(id_sel))
-                    if cell:
-                        ws_rec.update_cell(cell.row, 13, nuevo_est)
+                    if actualizar_estado_recibo(id_sel, nuevo_est):
                         st.success(f"Registro {id_sel} actualizado a {nuevo_est}.")
                         st.rerun()
+                    else:
+                        st.error("No se pudo actualizar el estado.")
 
     with t3:
-        df_users, _ = cargar_hoja("USUARIOS")
+        df_users = cargar_hoja("USUARIOS")
         mensajeros = df_users[df_users["ROL"] == "MENSAJERO"]
         with st.form("form_consignacion"):
             c1, c2 = st.columns(2)
             f_pago = c1.date_input("Fecha de consignación", value=date.today())
             sel_mens = c2.selectbox("Mensajero", mensajeros["NOMBRE_COMPLETO"].tolist())
             val_pago = st.number_input("Valor Consignado ($ COP)", min_value=0, step=1000)
-            link_sop = st.text_input("Link del comprobante (opcional)")
+            soporte_file = st.file_uploader("Subir comprobante de transferencia (Imagen o PDF)", type=["jpg", "jpeg", "png", "pdf"])
             obs_pago = st.text_input("Observaciones")
             guardar_pago = st.form_submit_button("Guardar Consignación", type="primary")
 
             if guardar_pago and val_pago > 0:
-                placa_m = mensajeros[mensajeros["NOMBRE_COMPLETO"] == sel_mens]["PLACA_ASIGNADA"].values[0]
-                _, ws_con = cargar_hoja("CONSIGNACIONES")
-                ws_con.append_row([
-                    str(uuid.uuid4())[:8].upper(),
-                    f_pago.strftime("%Y-%m-%d"),
-                    obtener_quincena(f_pago),
-                    sel_mens,
-                    placa_m,
-                    int(val_pago),
-                    link_sop,
-                    obs_pago
-                ], value_input_option="USER_ENTERED")
-                st.success(f"✅ Consignación de ${val_pago:,.0f} registrada para {sel_mens}.")
+                with st.spinner("Subiendo comprobante y registrando consignación..."):
+                    placa_m = mensajeros[mensajeros["NOMBRE_COMPLETO"] == sel_mens]["PLACA_ASIGNADA"].values[0]
+                    link_sop = ""
+                    if soporte_file is not None:
+                        ext = soporte_file.name.split(".")[-1].lower()
+                        mime = "application/pdf" if ext == "pdf" else f"image/{'jpeg' if ext in ['jpg', 'jpeg'] else ext}"
+                        nom_sop = f"PAGO_{f_pago.strftime('%Y%m%d')}_{placa_m}_{int(val_pago)}.{ext}"
+                        link_sop = subir_soporte_drive(soporte_file.getvalue(), nom_sop, tipo="transferencia", mime_type=mime)
+
+                    agregar_fila_sheet("CONSIGNACIONES", [
+                        str(uuid.uuid4())[:8].upper(),
+                        f_pago.strftime("%Y-%m-%d"),
+                        obtener_quincena(f_pago),
+                        sel_mens,
+                        placa_m,
+                        int(val_pago),
+                        link_sop,
+                        obs_pago
+                    ])
+                    st.success(f"✅ Consignación de ${val_pago:,.0f} registrada para {sel_mens}.")
 
 # ==============================================================================
 # CONTROLADOR PRINCIPAL
