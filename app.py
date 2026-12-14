@@ -697,7 +697,8 @@ def vista_admin(user):
                 placa_m = m_info["PLACA_ASIGNADA"]
                 cel_m = m_info["CELULAR"] if "CELULAR" in m_info else ""
 
-                opciones_vinc = ["ANTICIPO_GENERAL (Sin atar a un solo recibo)"]
+                # Preselecciona automáticamente el recibo pendiente si existe; ANTICIPO_GENERAL va al final
+                opciones_vinc = []
                 mapa_rec = {}
                 if not df_rec.empty:
                     rec_m = df_rec[
@@ -709,6 +710,7 @@ def vista_admin(user):
                         opciones_vinc.append(lbl)
                         mapa_rec[lbl] = r
 
+                opciones_vinc.append("ANTICIPO_GENERAL (Sin atar a un solo recibo)")
                 sel_vinc = st.selectbox("Cruzar con recibo pendiente:", opciones_vinc, key=f"pago_vinc_{file_id_buzon or st.session_state.pago_key}")
 
                 c1, c2 = st.columns(2)
@@ -766,7 +768,7 @@ def vista_admin(user):
                             msg_wa = (
                                 f"Hola {sel_mens_b}, desde SERGEM te confirmamos la transferencia por valor de "
                                 f"${val_tr:,.0f} (Comprobante: {ref_tr or id_pago}) correspondiente {detalle_wa}.\n\n"
-                                f"Ya puedes consultar y descargar tu comprobante ingresando a la app de Parqueaderos SERGEM."
+                                f"Ya puedes consultar y descargar tu comprobante ingresando a tu cuenta en la app de Parqueaderos SERGEM."
                             )
                             st.session_state.ultimo_whatsapp = {
                                 "nombre": sel_mens_b,
