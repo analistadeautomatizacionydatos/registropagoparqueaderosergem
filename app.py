@@ -8,6 +8,7 @@ import pandas as pd
 import requests
 import cv2
 import pytesseract
+from pyzbar.pyzbar import decode as decode_qr
 from PIL import Image
 import streamlit as st
 
@@ -94,12 +95,25 @@ def obtener_quincena(fecha_dt):
     return f"{fecha_dt.strftime('%Y-%m')}-{q}"
 
 # ==============================================================================
-# MOTOR DE LECTURA: QR DIAN + OCR TESSERACT (COSTO $0)
+# MOTOR DE LECTURA: QR DIAN (pyzbar) + OCR TESSERACT (COSTO $0)
 # ==============================================================================
+MESES_ES = {
+    "ENE": "01", "FEB": "02", "MAR": "03", "ABR": "04",
+    "MAY": "05", "JUN": "06", "JUL": "07", "AGO": "08",
+    "SEP": "09", "OCT": "10", "NOV": "11", "DIC": "12"
+}
+
+def limpiar_valor_cop(texto_num):
+    """Convierte '$21.000,00' o '21,000.00' a entero 21000 sin cortar en 21."""
+    sin_dec = re.sub(r"[\.,]\d{2}$", "", texto_num.strip())
+    solo_digitos = re.sub(r"\D", "", sin_dec)
+    return int(solo_digitos) if solo_digitos.isdigit() else 0
+
 def analizar_recibo(image_bytes):
     pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     img_np = np.array(pil_img)
     img_bgr = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
 
     resultado = {
         "n_factura": "",
@@ -111,32 +125,33 @@ def analizar_recibo(image_bytes):
         "calidad_ok": False
     }
 
-    # 1. Lector QR DIAN con OpenCV
-    detector = cv2.QRCodeDetector()
-    qr_data, _, _ = detector.detectAndDecode(img_bgr)
+    # 1. Lector QR DIAN con pyzbar (intenta en gris y con alto contraste Otsu)
+    qr_texto = ""
+    for variante in [gray, cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]]:
+        qrs = decode_qr(variante)
+        if qrs:
+            # Toma el QR más largo (el de la DIAN tiene el CUFE; el pequeño de abajo es solo URL)
+            qr_mayor = max(qrs, key=lambda q: len(q.data))
+            qr_texto = qr_mayor.data.decode("utf-8", errors="ignore")
+            break
 
-    if qr_data:
+    if qr_texto:
         resultado["qr_detectado"] = True
-        m_fac = re.search(r"NumFac[:=]\s*([A-Z0-9\-]+)", qr_data, re.IGNORECASE)
-        m_fec = re.search(r"FecFac[:=]\s*(\d{4}-\d{2}-\d{2})", qr_data, re.IGNORECASE)
-        m_val = re.search(r"ValTolFac[:=]\s*([\d\.]+)", qr_data, re.IGNORECASE)
-        m_cufe = re.search(r"(?:CUFE|documentkey)[:=]\s*([a-fA-F0-9]{40,})", qr_data, re.IGNORECASE)
+        m_fac = re.search(r"NumFac[:=]\s*([A-Z0-9\-]+)", qr_texto, re.IGNORECASE)
+        m_fec = re.search(r"FecFac[:=]\s*(\d{4}-\d{2}-\d{2})", qr_texto, re.IGNORECASE)
+        m_val = re.search(r"ValTolFac[:=]\s*([\d\.]+)", qr_texto, re.IGNORECASE)
+        m_cufe = re.search(r"(?:CUFE|documentkey)[:=]\s*([a-fA-F0-9]{40,})", qr_texto, re.IGNORECASE)
 
         if m_fac: resultado["n_factura"] = m_fac.group(1).strip()
         if m_fec: resultado["fecha_recibo"] = m_fec.group(1).strip()
         if m_val: resultado["valor"] = int(float(m_val.group(1)))
         if m_cufe: resultado["cufe"] = m_cufe.group(1).strip()
 
-    # 2. Preprocesamiento + OCR Tesseract para Placa y respaldo
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    gray = cv2.GaussianBlur(gray, (3, 3), 0)
-    thresh = cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 15, 8
-    )
-    texto = pytesseract.image_to_string(thresh, lang="spa+eng", config="--psm 6")
+    # 2. OCR Tesseract sobre escala de grises limpia (sin adaptiveThreshold destructivo)
+    texto = pytesseract.image_to_string(gray, lang="spa+eng", config="--psm 4")
 
-    # Placa después de 'Placa' o 'Prepago' (Carros ABC123 / Motos ABC12D)
-    m_placa_ctx = re.search(r"(?:Placa|Prepago)\s*[:\-]?\s*([A-Z]{3}\d{2}[A-Z0-9])", texto, re.IGNORECASE)
+    # Placa después de 'Placa' o 'Prepago'
+    m_placa_ctx = re.search(r"(?:Placa|Prepago)\s*[:\-]?\s*([A-Z0-9]{6})", texto, re.IGNORECASE)
     if m_placa_ctx:
         resultado["placa_recibo"] = m_placa_ctx.group(1).upper()
     else:
@@ -144,24 +159,34 @@ def analizar_recibo(image_bytes):
         if m_placa_gen:
             resultado["placa_recibo"] = m_placa_gen.group(1)
 
+    # Respaldo de Número de Factura (VID-XXXXX)
     if not resultado["n_factura"]:
-        m_vid = re.search(r"\b(VID-\d+)\b", texto, re.IGNORECASE)
+        m_vid = re.search(r"\b(VID[\-\s]?\d+)\b", texto, re.IGNORECASE)
         if m_vid:
-            resultado["n_factura"] = m_vid.group(1).upper()
+            resultado["n_factura"] = m_vid.group(1).upper().replace(" ", "-")
 
+    # Respaldo de Fecha (formato 2026-DIC-10 o 10/DIC/2026)
+    if not resultado["qr_detectado"]:
+        m_f1 = re.search(r"(\d{4})[\-\/]([A-Z]{3})[\-\/](\d{2})", texto.upper())
+        m_f2 = re.search(r"(\d{2})[\-\/]([A-Z]{3})[\-\/](\d{4})", texto.upper())
+        if m_f1 and m_f1.group(2) in MESES_ES:
+            resultado["fecha_recibo"] = f"{m_f1.group(1)}-{MESES_ES[m_f1.group(2)]}-{m_f1.group(3)}"
+        elif m_f2 and m_f2.group(2) in MESES_ES:
+            resultado["fecha_recibo"] = f"{m_f2.group(3)}-{MESES_ES[m_f2.group(2)]}-{m_f2.group(1)}"
+
+    # Respaldo de Valor Total
     if resultado["valor"] == 0:
-        m_tot = re.search(r"TOTAL\s*[:$]?\s*\$?\s*([\d\.,]+)", texto, re.IGNORECASE)
+        m_tot = re.search(r"TOTAL\s*[:\.\s]*\$?\s*([\d\.,]+)", texto, re.IGNORECASE)
         if m_tot:
-            val_limpio = m_tot.group(1).replace(".", "").split(",")[0]
-            if val_limpio.isdigit():
-                resultado["valor"] = int(val_limpio)
+            resultado["valor"] = limpiar_valor_cop(m_tot.group(1))
 
+    # Respaldo de CUFE
     if not resultado["cufe"]:
         m_cufe_txt = re.search(r"\b([a-f0-9]{64,96})\b", texto.replace("\n", "").replace(" ", ""))
         if m_cufe_txt:
             resultado["cufe"] = m_cufe_txt.group(1)
 
-    if resultado["qr_detectado"] or (resultado["valor"] > 0 and (resultado["placa_recibo"] or resultado["n_factura"])):
+    if resultado["qr_detectado"] or (resultado["valor"] >= 1000 and (resultado["placa_recibo"] or resultado["n_factura"])):
         resultado["calidad_ok"] = True
 
     return resultado
@@ -235,14 +260,14 @@ def vista_mensajero(user):
                     with st.form("confirmar_recibo"):
                         f_recibo = st.date_input("Fecha del recibo", value=datetime.strptime(datos["fecha_recibo"], "%Y-%m-%d").date())
                         n_fac = st.text_input("Número de Factura / Recibo", value=datos["n_factura"])
-                        placa_leida = st.text_input("Placa detectada en el recibo", value=datos["placa_recibo"] or user["PLACA_ASIGNADA"]).upper().strip()
+                        placa_leida = st.text_input("Placa detectada en el recibo", value=datos["placa_recibo"]).upper().strip()
                         valor = st.number_input("Valor Total ($ COP)", min_value=0, step=500, value=int(datos["valor"]))
                         obs = st.text_input("Observaciones (opcional)")
                         enviar = st.form_submit_button("Registrar Recibo", type="primary", use_container_width=True)
 
                         if enviar:
-                            if valor <= 0 or not n_fac:
-                                st.error("El valor debe ser mayor a 0 y debe tener número de factura.")
+                            if valor <= 0 or not n_fac or not placa_leida:
+                                st.error("Verifica que el valor sea mayor a 0 y que el número de factura y la placa no estén vacíos.")
                             else:
                                 with st.spinner("Validando duplicados y guardando en Drive..."):
                                     df_rec = cargar_hoja("REGISTRO_RECIBOS")
