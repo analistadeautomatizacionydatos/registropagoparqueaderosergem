@@ -3,7 +3,7 @@ import re
 import uuid
 import base64
 from urllib.parse import quote
-from datetime import datetime, date
+from datetime import datetime, date, timezone, timedelta
 import numpy as np
 import pandas as pd
 import requests
@@ -14,7 +14,7 @@ from PIL import Image
 import streamlit as st
 
 # ==============================================================================
-# CONFIGURACIÓN DE PÁGINA E IDENTIDAD VISUAL SERGEM
+# CONFIGURACIÓN DE PÁGINA, HORA COLOMBIA E IDENTIDAD VISUAL SERGEM
 # ==============================================================================
 st.set_page_config(
     page_title="SERGEM | Control de Parqueaderos Envigado",
@@ -23,8 +23,20 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
+TZ_COLOMBIA = timezone(timedelta(hours=-5))
+
+def ahora_colombia():
+    return datetime.now(TZ_COLOMBIA)
+
+def hoy_colombia():
+    return ahora_colombia().date()
+
 st.markdown("""
     <style>
+    #MainMenu {visibility: hidden;}
+    footer {visibility: hidden;}
+    header [data-testid="stToolbar"] {visibility: hidden;}
+    .stAppDeployButton {display: none;}
     .stButton>button {
         border-radius: 8px;
         font-weight: 600;
@@ -147,7 +159,7 @@ def registrar_log(usuario, rol, evento, detalle):
     try:
         payload = {
             "accion": "registrar_log",
-            "fecha_hora": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "fecha_hora": ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
             "usuario": str(usuario),
             "rol": str(rol),
             "evento": evento,
@@ -235,7 +247,7 @@ def analizar_recibo(image_bytes):
 
     resultado = {
         "n_factura": "",
-        "fecha_recibo": date.today().strftime("%Y-%m-%d"),
+        "fecha_recibo": hoy_colombia().strftime("%Y-%m-%d"),
         "valor": 0,
         "cufe": "",
         "placa_recibo": "",
@@ -310,7 +322,7 @@ def analizar_comprobante_transferencia(image_bytes):
     res = {
         "valor": 0,
         "referencia": "",
-        "fecha": date.today().strftime("%Y-%m-%d"),
+        "fecha": hoy_colombia().strftime("%Y-%m-%d"),
         "canal": "Transferencia",
         "celular_detectado": ""
     }
@@ -350,7 +362,6 @@ def analizar_comprobante_transferencia(image_bytes):
     elif m_f_corta and m_f_corta.group(2).upper() in MESES_ES:
         res["fecha"] = f"{m_f_corta.group(3)}-{MESES_ES[m_f_corta.group(2).upper()]}-{int(m_f_corta.group(1)):02d}"
 
-    # Detectar número celular colombiano (3XX XXX XXXX) para sugerir mensajero
     m_cel = re.search(r"\b(3\d{2}[\s\-]?\d{3}[\s\-]?\d{4})\b", texto)
     if m_cel:
         res["celular_detectado"] = re.sub(r"\D", "", m_cel.group(1))
@@ -364,6 +375,8 @@ if "user" not in st.session_state:
     st.session_state.user = None
 if "upload_key" not in st.session_state:
     st.session_state.upload_key = 0
+if "pago_key" not in st.session_state:
+    st.session_state.pago_key = 0
 if "msg_exito_recibo" not in st.session_state:
     st.session_state.msg_exito_recibo = None
 if "ultimo_whatsapp" not in st.session_state:
@@ -489,7 +502,7 @@ def vista_mensajero(user):
 
                                         nueva_fila = [
                                             id_reg,
-                                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                            ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
                                             f_recibo.strftime("%Y-%m-%d"),
                                             obtener_quincena(f_recibo),
                                             user["USUARIO"],
@@ -556,7 +569,7 @@ def vista_mensajero(user):
             st.info("Aún no hay consignaciones en el sistema.")
 
 # ==============================================================================
-# FRAGMENTO DE MONITOREO AUTOMÁTICO (ACTUALIZA CADA 60 SEGUNDOS)
+# FRAGMENTO DE MONITOREO AUTOMÁTICO (HORA COLOMBIA, SIN INTERRUMPIR AL USUARIO)
 # ==============================================================================
 @st.fragment(run_every=60)
 def barra_metricas_en_vivo():
@@ -569,7 +582,7 @@ def barra_metricas_en_vivo():
     m1.metric("📥 En Buzón Transferencias", len(buzon))
     m2.metric("⏳ Recibos Pendientes Pago", pend_pago)
     m3.metric("⚠️ En Revisión Manual", rev_man)
-    m4.metric("🕒 Última sincronización", datetime.now().strftime("%H:%M:%S"))
+    m4.metric("🕒 Última sincronización (COL)", ahora_colombia().strftime("%H:%M:%S"))
 
 # ==============================================================================
 # VISTA ADMINISTRADOR (JULIETH / JAVIER)
@@ -585,11 +598,10 @@ def vista_admin(user):
     barra_metricas_en_vivo()
     st.markdown("---")
 
-    t_buzon, t_recibos, t_liq, t_consig, t_log = st.tabs([
-        "📥 Buzón de Transferencias",
+    t_pagos, t_recibos, t_liq, t_log = st.tabs([
+        "💳 Procesar Pagos (Buzón / Subida)",
         "🔍 Recibos en la Nube",
         "📊 Liquidación Quincenal",
-        "💸 Consignación Manual",
         "📜 Trazabilidad"
     ])
 
@@ -598,12 +610,9 @@ def vista_admin(user):
     df_rec = cargar_hoja("REGISTRO_RECIBOS")
 
     # --------------------------------------------------------------------------
-    # TAB 1: BUZÓN DE TRANSFERENCIAS DESDE DRIVE (CERO REPROCESO)
+    # TAB 1: PROCESAR PAGOS (BUZÓN DE DRIVE O SUBIDA MANUAL CON OCR Y VISTA PREVIA)
     # --------------------------------------------------------------------------
-    with t_buzon:
-        st.info("Los comprobantes que compartas desde Bancolombia, Bre-B o Nequi a la carpeta **Buzon_Transferencias** aparecen aquí automáticamente.")
-        archivos_buzon = listar_buzon_drive()
-
+    with t_pagos:
         if st.session_state.ultimo_whatsapp:
             wa = st.session_state.ultimo_whatsapp
             st.success(f"✅ Pago procesado para **{wa['nombre']}**.")
@@ -619,113 +628,153 @@ def vista_admin(user):
                 st.rerun()
             st.markdown("---")
 
-        if not archivos_buzon:
-            st.success("🎉 ¡El buzón está al día! No hay comprobantes pendientes por procesar.")
+        origen = st.radio(
+            "¿De dónde deseas tomar el comprobante de transferencia?",
+            ["📥 Desde Buzón de Drive", "📤 Subir comprobante manualmente"],
+            horizontal=True
+        )
+
+        img_bytes = None
+        nombre_orig = ""
+        es_pdf = False
+        file_id_buzon = None
+
+        if origen == "📥 Desde Buzón de Drive":
+            archivos_buzon = listar_buzon_drive()
+            if not archivos_buzon:
+                st.info("No hay comprobantes pendientes en **Buzon_Transferencias**. Puedes compartir uno desde tu banco a Drive o usar la opción **Subir comprobante manualmente**.")
+            else:
+                opciones_buzon = [f"{a['nombre']} ({a['fecha']})" for a in archivos_buzon]
+                idx_sel = st.selectbox("Selecciona el comprobante para previsualizar y cruzar:", range(len(archivos_buzon)), format_func=lambda i: opciones_buzon[i])
+                archivo_actual = archivos_buzon[idx_sel]
+                file_id_buzon = archivo_actual["id"]
+                nombre_orig = archivo_actual["nombre"]
+                es_pdf = "pdf" in archivo_actual.get("mime_type", "").lower()
+
+                with st.spinner("Cargando vista previa y leyendo comprobante con OCR..."):
+                    res_file = obtener_archivo_privado(file_id_buzon)
+                if res_file.get("ok"):
+                    img_bytes = base64.b64decode(res_file["base64"])
         else:
-            opciones_buzon = [f"{a['nombre']} ({a['fecha']})" for a in archivos_buzon]
-            idx_sel = st.selectbox("Selecciona un comprobante del buzón:", range(len(archivos_buzon)), format_func=lambda i: opciones_buzon[i])
-            archivo_actual = archivos_buzon[idx_sel]
+            archivo_up = st.file_uploader(
+                "Sube el comprobante de transferencia (Imagen o PDF)",
+                type=["jpg", "jpeg", "png", "pdf"],
+                key=f"up_pago_{st.session_state.pago_key}"
+            )
+            if archivo_up is not None:
+                img_bytes = archivo_up.getvalue()
+                nombre_orig = archivo_up.name
+                es_pdf = nombre_orig.lower().endswith(".pdf")
 
-            with st.spinner("Leyendo comprobante con OCR..."):
-                res_file = obtener_archivo_privado(archivo_actual["id"])
+        if img_bytes is not None:
+            datos_tr = (
+                {"valor": 0, "referencia": "", "fecha": hoy_colombia().strftime("%Y-%m-%d"), "canal": "Transferencia PDF", "celular_detectado": ""}
+                if es_pdf
+                else analizar_comprobante_transferencia(img_bytes)
+            )
 
-            if res_file.get("ok"):
-                img_bytes = base64.b64decode(res_file["base64"])
-                datos_tr = analizar_comprobante_transferencia(img_bytes)
+            col_prev, col_form = st.columns([1, 1.3])
+            with col_prev:
+                if es_pdf:
+                    st.info(f"📄 Documento PDF cargado: **{nombre_orig}**")
+                else:
+                    st.image(img_bytes, caption=f"Vista previa ({datos_tr['canal']})", use_container_width=True)
 
-                col_prev, col_form = st.columns([1, 1.3])
-                with col_prev:
-                    st.image(img_bytes, caption=f"Detectado: {datos_tr['canal']}", use_container_width=True)
+            with col_form:
+                lista_mens = mensajeros["NOMBRE_COMPLETO"].tolist() if not mensajeros.empty else []
+                idx_mens = 0
+                if datos_tr["celular_detectado"] and not mensajeros.empty and "CELULAR" in mensajeros.columns:
+                    cels_limpios = mensajeros["CELULAR"].astype(str).apply(lambda x: re.sub(r"\D", "", x)[-10:])
+                    match_c = mensajeros[cels_limpios == datos_tr["celular_detectado"][-10:]]
+                    if not match_c.empty:
+                        idx_mens = lista_mens.index(match_c.iloc[0]["NOMBRE_COMPLETO"])
+                        st.success(f"✅ Mensajero sugerido por celular: **{match_c.iloc[0]['NOMBRE_COMPLETO']}**")
+                else:
+                    st.info("Selecciona manualmente el mensajero y el movimiento correspondiente mirando la vista previa.")
 
-                with col_form:
-                    # Intentar preseleccionar el mensajero si se detectó el celular
-                    lista_mens = mensajeros["NOMBRE_COMPLETO"].tolist() if not mensajeros.empty else []
-                    idx_mens = 0
-                    if datos_tr["celular_detectado"] and not mensajeros.empty and "CELULAR" in mensajeros.columns:
-                        cels_limpios = mensajeros["CELULAR"].astype(str).apply(lambda x: re.sub(r"\D", "", x)[-10:])
-                        match_c = mensajeros[cels_limpios == datos_tr["celular_detectado"][-10:]]
-                        if not match_c.empty:
-                            idx_mens = lista_mens.index(match_c.iloc[0]["NOMBRE_COMPLETO"])
-                            st.success(f"✅ Mensajero identificado automáticamente por celular: **{match_c.iloc[0]['NOMBRE_COMPLETO']}**")
+                sel_mens_b = st.selectbox("Mensajero destinatario", lista_mens, index=idx_mens, key=f"pago_mens_{file_id_buzon or st.session_state.pago_key}")
+                m_info = mensajeros[mensajeros["NOMBRE_COMPLETO"] == sel_mens_b].iloc[0]
+                placa_m = m_info["PLACA_ASIGNADA"]
+                cel_m = m_info["CELULAR"] if "CELULAR" in m_info else ""
 
-                    sel_mens_b = st.selectbox("Mensajero destinatario", lista_mens, index=idx_mens, key="buzon_mens")
-                    m_info = mensajeros[mensajeros["NOMBRE_COMPLETO"] == sel_mens_b].iloc[0]
-                    placa_m = m_info["PLACA_ASIGNADA"]
-                    cel_m = m_info["CELULAR"] if "CELULAR" in m_info else ""
+                opciones_vinc = ["ANTICIPO_GENERAL (Sin atar a un solo recibo)"]
+                mapa_rec = {}
+                if not df_rec.empty:
+                    rec_m = df_rec[
+                        (df_rec["PLACA_ASIGNADA"].astype(str).str.upper() == str(placa_m).upper()) &
+                        (df_rec.get("ESTADO_PAGO", pd.Series(["PENDIENTE"] * len(df_rec))).replace("", "PENDIENTE") == "PENDIENTE")
+                    ]
+                    for _, r in rec_m.iterrows():
+                        lbl = f"{r['ID_REGISTRO']} | {r['FECHA_RECIBO']} | {r['N_FACTURA']} | ${r['VALOR']}"
+                        opciones_vinc.append(lbl)
+                        mapa_rec[lbl] = r
 
-                    # Buscar recibos pendientes de ese mensajero
-                    opciones_vinc = ["ANTICIPO_GENERAL (Sin atar a un solo recibo)"]
-                    mapa_rec = {}
-                    if not df_rec.empty:
-                        rec_m = df_rec[
-                            (df_rec["PLACA_ASIGNADA"].astype(str).str.upper() == str(placa_m).upper()) &
-                            (df_rec.get("ESTADO_PAGO", pd.Series(["PENDIENTE"]*len(df_rec))).replace("", "PENDIENTE") == "PENDIENTE")
-                        ]
-                        for _, r in rec_m.iterrows():
-                            lbl = f"{r['ID_REGISTRO']} | {r['FECHA_RECIBO']} | {r['N_FACTURA']} | ${r['VALOR']}"
-                            opciones_vinc.append(lbl)
-                            mapa_rec[lbl] = r
+                sel_vinc = st.selectbox("Cruzar con recibo pendiente:", opciones_vinc, key=f"pago_vinc_{file_id_buzon or st.session_state.pago_key}")
 
-                    sel_vinc = st.selectbox("Asociar a registro pendiente:", opciones_vinc, key="buzon_vinc")
+                c1, c2 = st.columns(2)
+                val_tr = c1.number_input("Valor Transferido ($ COP)", min_value=0, step=500, value=int(datos_tr["valor"]), key=f"pago_val_{file_id_buzon or st.session_state.pago_key}")
+                f_tr = c2.date_input("Fecha Transferencia", value=datetime.strptime(datos_tr["fecha"], "%Y-%m-%d").date(), key=f"pago_fec_{file_id_buzon or st.session_state.pago_key}")
+                ref_tr = st.text_input("N° Comprobante / Referencia", value=datos_tr["referencia"], key=f"pago_ref_{file_id_buzon or st.session_state.pago_key}")
+                obs_tr = st.text_input("Observaciones", value=f"{datos_tr['canal']} Ref: {datos_tr['referencia']}" if datos_tr["referencia"] else datos_tr["canal"], key=f"pago_obs_{file_id_buzon or st.session_state.pago_key}")
 
-                    c1, c2 = st.columns(2)
-                    val_tr = c1.number_input("Valor Transferido ($ COP)", min_value=0, step=500, value=int(datos_tr["valor"]), key="buzon_val")
-                    f_tr = c2.date_input("Fecha Transferencia", value=datetime.strptime(datos_tr["fecha"], "%Y-%m-%d").date(), key="buzon_fec")
-                    ref_tr = st.text_input("N° Comprobante / Referencia", value=datos_tr["referencia"], key="buzon_ref")
-                    obs_tr = st.text_input("Observaciones", value=f"{datos_tr['canal']} Ref: {datos_tr['referencia']}" if datos_tr["referencia"] else datos_tr["canal"], key="buzon_obs")
+                # Alerta automática si el valor transferido difiere del recibo seleccionado
+                if sel_vinc in mapa_rec:
+                    val_recibo = limpiar_valor_cop(mapa_rec[sel_vinc]["VALOR"])
+                    dif = val_tr - val_recibo
+                    if dif > 0:
+                        st.warning(f"⚠️ **Transferencia MAYOR al recibo:** Se transfieren **${dif:,.0f} de más** (quedará como **Saldo a Favor** en la liquidación).")
+                    elif dif < 0:
+                        st.error(f"⚠️ **Transferencia MENOR al recibo:** Faltan **${abs(dif):,.0f}** por cubrir (quedará como **Saldo en Contra / Por Pagar**).")
+                    else:
+                        st.success("✅ El valor transferido coincide exactamente con el valor del recibo.")
 
-                    # Alerta automática si el valor transferido difiere del recibo seleccionado
-                    if sel_vinc in mapa_rec:
-                        val_recibo = limpiar_valor_cop(mapa_rec[sel_vinc]["VALOR"])
-                        dif = val_tr - val_recibo
-                        if dif > 0:
-                            st.warning(f"⚠️ **Transferencia MAYOR al recibo:** Se transfieren **${dif:,.0f} de más** (quedará como **Saldo a Favor** en la liquidación quincenal).")
-                        elif dif < 0:
-                            st.error(f"⚠️ **Transferencia MENOR al recibo:** Faltan **${abs(dif):,.0f}** por cubrir (quedará como **Saldo en Contra / Por Pagar**).")
-                        else:
-                            st.success("✅ El valor transferido coincide exactamente con el valor del recibo.")
+                if st.button("✅ Confirmar Pago y Archivar Soporte", type="primary", use_container_width=True):
+                    if val_tr <= 0:
+                        st.error("El valor transferido debe ser mayor a 0.")
+                    else:
+                        with st.spinner("Archivando soporte en carpeta privada y actualizando Sheets..."):
+                            id_pago = str(uuid.uuid4())[:8].upper()
+                            id_reg_rel = sel_vinc.split(" | ")[0] if sel_vinc in mapa_rec else "ANTICIPO_GENERAL"
+                            ext = nombre_orig.split(".")[-1].lower() if "." in nombre_orig else "jpg"
+                            nuevo_nom = f"PAGO_{f_tr.strftime('%Y%m%d')}_{placa_m}_{val_tr}_{id_pago}.{ext}"
 
-                    if st.button("✅ Confirmar Pago y Archivar en Carpeta Privada", type="primary", use_container_width=True):
-                        if val_tr <= 0:
-                            st.error("El valor transferido debe ser mayor a 0.")
-                        else:
-                            with st.spinner("Archivando soporte en carpeta privada y actualizando Sheets..."):
-                                id_pago = str(uuid.uuid4())[:8].upper()
-                                id_reg_rel = sel_vinc.split(" | ")[0] if sel_vinc in mapa_rec else "ANTICIPO_GENERAL"
-                                ext = archivo_actual["nombre"].split(".")[-1] if "." in archivo_actual["nombre"] else "jpg"
-                                nuevo_nom = f"PAGO_{f_tr.strftime('%Y%m%d')}_{placa_m}_{val_tr}_{id_pago}.{ext}"
+                            if file_id_buzon:
+                                id_archivado = mover_archivo_de_buzon(file_id_buzon, nuevo_nom)
+                            else:
+                                mime = "application/pdf" if ext == "pdf" else f"image/{'jpeg' if ext in ['jpg', 'jpeg'] else ext}"
+                                id_archivado = subir_soporte_drive(img_bytes, nuevo_nom, tipo="transferencia", mime_type=mime)
 
-                                id_archivado = mover_archivo_de_buzon(archivo_actual["id"], nuevo_nom)
+                            agregar_fila_sheet("CONSIGNACIONES", [
+                                id_pago,
+                                f_tr.strftime("%Y-%m-%d"),
+                                obtener_quincena(f_tr),
+                                sel_mens_b,
+                                placa_m,
+                                int(val_tr),
+                                id_archivado,
+                                obs_tr,
+                                id_reg_rel
+                            ])
 
-                                agregar_fila_sheet("CONSIGNACIONES", [
-                                    id_pago,
-                                    f_tr.strftime("%Y-%m-%d"),
-                                    obtener_quincena(f_tr),
-                                    sel_mens_b,
-                                    placa_m,
-                                    int(val_tr),
-                                    id_archivado,
-                                    obs_tr,
-                                    id_reg_rel
-                                ])
+                            if id_reg_rel != "ANTICIPO_GENERAL":
+                                marcar_recibo_pagado(id_reg_rel, id_archivado)
 
-                                if id_reg_rel != "ANTICIPO_GENERAL":
-                                    marcar_recibo_pagado(id_reg_rel, id_archivado)
+                            origen_log = "PAGO_BUZON" if file_id_buzon else "PAGO_MANUAL"
+                            registrar_log(user["USUARIO"], user["ROL"], origen_log, f"Pago {id_pago} | {sel_mens_b} | ${val_tr:,} | Ref: {ref_tr} | Vinculado: {id_reg_rel}")
 
-                                registrar_log(user["USUARIO"], user["ROL"], "PAGO_BUZON", f"Pago {id_pago} | {sel_mens_b} | ${val_tr:,} | Ref: {ref_tr} | Vinculado: {id_reg_rel}")
-
-                                detalle_wa = f"al recibo {mapa_rec[sel_vinc]['N_FACTURA']} del {mapa_rec[sel_vinc]['FECHA_RECIBO']}" if sel_vinc in mapa_rec else "a anticipo de parqueaderos"
-                                msg_wa = (
-                                    f"Hola {sel_mens_b}, desde SERGEM te confirmamos la transferencia por valor de "
-                                    f"${val_tr:,.0f} (Comprobante: {ref_tr or id_pago}) correspondiente {detalle_wa}.\n\n"
-                                    f"Ya puedes consultar y descargar tu comprobante ingresando a la app de Parqueaderos SERGEM."
-                                )
-                                st.session_state.ultimo_whatsapp = {
-                                    "nombre": sel_mens_b,
-                                    "url": generar_link_whatsapp(cel_m, msg_wa)
-                                }
-                                st.cache_data.clear()
-                                st.rerun()
+                            detalle_wa = f"al recibo {mapa_rec[sel_vinc]['N_FACTURA']} del {mapa_rec[sel_vinc]['FECHA_RECIBO']}" if sel_vinc in mapa_rec else "a anticipo de parqueaderos"
+                            msg_wa = (
+                                f"Hola {sel_mens_b}, desde SERGEM te confirmamos la transferencia por valor de "
+                                f"${val_tr:,.0f} (Comprobante: {ref_tr or id_pago}) correspondiente {detalle_wa}.\n\n"
+                                f"Ya puedes consultar y descargar tu comprobante ingresando a la app de Parqueaderos SERGEM."
+                            )
+                            st.session_state.ultimo_whatsapp = {
+                                "nombre": sel_mens_b,
+                                "url": generar_link_whatsapp(cel_m, msg_wa)
+                            }
+                            st.session_state.pago_key += 1
+                            st.cache_data.clear()
+                            st.rerun()
 
     # --------------------------------------------------------------------------
     # TAB 2: RECIBOS EN LA NUBE (AUDITORÍA + VISTA PREVIA PRIVADA)
@@ -786,69 +835,7 @@ def vista_admin(user):
             st.download_button("⬇️ Descargar Liquidación (CSV)", csv, "liquidacion_envigado.csv", "text/csv")
 
     # --------------------------------------------------------------------------
-    # TAB 4: CONSIGNACIÓN MANUAL (RESPALDO CON OCR)
-    # --------------------------------------------------------------------------
-    with t_consig:
-        st.markdown("Usa esta opción si deseas subir un comprobante directamente desde tu computador o galería.")
-        archivo_man = st.file_uploader("Subir comprobante de transferencia (Imagen o PDF)", type=["jpg", "jpeg", "png", "pdf"], key="up_man_consig")
-        datos_man = {"valor": 0, "referencia": "", "fecha": date.today().strftime("%Y-%m-%d"), "canal": "Transferencia"}
-
-        if archivo_man is not None and not archivo_man.name.lower().endswith(".pdf"):
-            with st.spinner("Leyendo comprobante con OCR..."):
-                datos_man = analizar_comprobante_transferencia(archivo_man.getvalue())
-            st.success(f"OCR detectado ({datos_man['canal']}): **${datos_man['valor']:,.0f}** | Ref: **{datos_man['referencia']}**")
-
-        if not mensajeros.empty:
-            with st.form("form_consig_manual"):
-                c1, c2 = st.columns(2)
-                f_pago = c1.date_input("Fecha de consignación", value=datetime.strptime(datos_man["fecha"], "%Y-%m-%d").date())
-                sel_mens = c2.selectbox("Mensajero", mensajeros["NOMBRE_COMPLETO"].tolist())
-                val_pago = st.number_input("Valor Consignado ($ COP)", min_value=0, step=500, value=int(datos_man["valor"]))
-                obs_pago = st.text_input("Observaciones", value=f"{datos_man['canal']} Ref: {datos_man['referencia']}" if datos_man["referencia"] else "")
-                guardar_pago = st.form_submit_button("Guardar Consignación", type="primary")
-
-                if guardar_pago and val_pago > 0:
-                    with st.spinner("Guardando soporte privado y registrando consignación..."):
-                        m_info = mensajeros[mensajeros["NOMBRE_COMPLETO"] == sel_mens].iloc[0]
-                        placa_m = m_info["PLACA_ASIGNADA"]
-                        cel_m = m_info["CELULAR"] if "CELULAR" in m_info else ""
-
-                        id_sop = ""
-                        if archivo_man is not None:
-                            ext = archivo_man.name.split(".")[-1].lower()
-                            mime = "application/pdf" if ext == "pdf" else f"image/{'jpeg' if ext in ['jpg', 'jpeg'] else ext}"
-                            nom_sop = f"ANTICIPO_{f_pago.strftime('%Y%m%d')}_{placa_m}_{int(val_pago)}.{ext}"
-                            id_sop = subir_soporte_drive(archivo_man.getvalue(), nom_sop, tipo="transferencia", mime_type=mime)
-
-                        id_pago = str(uuid.uuid4())[:8].upper()
-                        agregar_fila_sheet("CONSIGNACIONES", [
-                            id_pago,
-                            f_pago.strftime("%Y-%m-%d"),
-                            obtener_quincena(f_pago),
-                            sel_mens,
-                            placa_m,
-                            int(val_pago),
-                            id_sop,
-                            obs_pago,
-                            "ANTICIPO_GENERAL"
-                        ])
-                        registrar_log(user["USUARIO"], user["ROL"], "ANTICIPO_MANUAL", f"ID {id_pago} | {sel_mens} | ${val_pago:,}")
-                        st.cache_data.clear()
-                        st.success(f"✅ Consignación de ${val_pago:,.0f} registrada para {sel_mens}.")
-
-                        msg_wa = (
-                            f"Hola {sel_mens}, desde SERGEM te confirmamos el envío de transferencia para parqueaderos "
-                            f"por valor de ${val_pago:,.0f} ({f_pago.strftime('%Y-%m-%d')}). Ya puedes ver tu soporte en la app."
-                        )
-                        url_wa = generar_link_whatsapp(cel_m, msg_wa)
-                        if url_wa:
-                            st.markdown(
-                                f'<a href="{url_wa}" target="_blank" class="whatsapp-btn">📲 Notificar por WhatsApp a {sel_mens}</a>',
-                                unsafe_allow_html=True
-                            )
-
-    # --------------------------------------------------------------------------
-    # TAB 5: TRAZABILIDAD
+    # TAB 4: TRAZABILIDAD
     # --------------------------------------------------------------------------
     with t_log:
         df_log = cargar_hoja("TRAZABILIDAD")
