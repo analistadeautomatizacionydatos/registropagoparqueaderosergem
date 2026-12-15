@@ -438,7 +438,6 @@ def calcular_liquidacion_dinamica(quincena_sel, mensajeros, df_rec, df_con, df_s
         nombre = m["NOMBRE_COMPLETO"]
         tipo = m["TIPO_VEHICULO"]
 
-        # Consignado en la quincena
         consig = 0
         if not df_con.empty:
             sub_c = df_con[
@@ -447,7 +446,6 @@ def calcular_liquidacion_dinamica(quincena_sel, mensajeros, df_rec, df_con, df_s
             ]
             consig = sum(a_numero(v) for v in sub_c["VALOR_CONSIGNADO"])
 
-        # Total parqueadero aprobado en la quincena
         gasto = 0
         if not df_rec.empty:
             sub_r = df_rec[
@@ -457,7 +455,6 @@ def calcular_liquidacion_dinamica(quincena_sel, mensajeros, df_rec, df_con, df_s
             ]
             gasto = sum(a_numero(v) for v in sub_r["VALOR"])
 
-        # Saldos anteriores
         fav_ant, neg_ant = 0, 0
         if not df_saldos.empty:
             sub_s = df_saldos[
@@ -469,6 +466,8 @@ def calcular_liquidacion_dinamica(quincena_sel, mensajeros, df_rec, df_con, df_s
                 neg_ant = sum(a_numero(v) for v in sub_s["SALDO_NEGATIVO_ANT"])
 
         disponible = consig + fav_ant
+        pend_legalizar = max(0, disponible - gasto)
+        pct_legalizado = (gasto / disponible * 100) if disponible > 0 else 0.0
         neto = disponible - gasto - neg_ant
         estado = "SALDO A FAVOR" if neto > 0 else ("SALDO EN CONTRA (PAGAR)" if neto < 0 else "A PAZ Y SALVO")
 
@@ -478,6 +477,8 @@ def calcular_liquidacion_dinamica(quincena_sel, mensajeros, df_rec, df_con, df_s
             "FLOTA": tipo,
             "CONSIGNADO": consig,
             "PARQUEADERO": gasto,
+            "PEND_LEGALIZAR": pend_legalizar,
+            "%_LEGALIZADO": pct_legalizado,
             "SALDO_FAV_ANT": fav_ant,
             "DISPONIBLE": disponible,
             "SALDO_NEG_ANT": neg_ant,
@@ -567,7 +568,6 @@ def render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log):
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    # KPIs Operativos y Antifraude
     rec_q = df_rec[df_rec["QUINCENA"].astype(str).str.strip() == q_sel] if not df_rec.empty else pd.DataFrame()
     tot_rec = len(rec_q)
     aprob = len(rec_q[rec_q["ESTADO_AUDITORIA"] == "APROBADO"]) if not rec_q.empty else 0
@@ -606,9 +606,14 @@ def render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log):
     st.markdown("**🚐 Comparativo por Tipo de Flota (Carry Van vs. Motos)**")
     df_liq_full = calcular_liquidacion_dinamica(q_sel, mensajeros, df_rec, df_con, df_saldos)
     if not df_liq_full.empty:
-        res_flota = df_liq_full.groupby("FLOTA")[["CONSIGNADO", "PARQUEADERO", "SALDO_FINAL"]].sum().reset_index()
+        res_flota = df_liq_full.groupby("FLOTA")[["CONSIGNADO", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FINAL"]].sum().reset_index()
         st.dataframe(
-            res_flota.style.format({"CONSIGNADO": "${:,.0f}", "PARQUEADERO": "${:,.0f}", "SALDO_FINAL": "${:,.0f}"}),
+            res_flota.style.format({
+                "CONSIGNADO": "${:,.0f}",
+                "PARQUEADERO": "${:,.0f}",
+                "PEND_LEGALIZAR": "${:,.0f}",
+                "SALDO_FINAL": "${:,.0f}"
+            }),
             use_container_width=True,
             hide_index=True
         )
@@ -626,10 +631,12 @@ def render_liquidacion_y_matriz(mensajeros, df_rec, df_con, df_saldos):
 
     with sub1:
         if not df_liq.empty:
-            cols_mon = ["CONSIGNADO", "PARQUEADERO", "SALDO_FAV_ANT", "DISPONIBLE", "SALDO_NEG_ANT", "SALDO_FINAL"]
+            cols_mon = ["CONSIGNADO", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FAV_ANT", "DISPONIBLE", "SALDO_NEG_ANT", "SALDO_FINAL"]
+            formato_cols = {c: "${:,.0f}" for c in cols_mon}
+            formato_cols["%_LEGALIZADO"] = "{:.1f}%"
             styler = (
                 df_liq.style
-                .format({c: "${:,.0f}" for c in cols_mon})
+                .format(formato_cols)
                 .map(estilo_semaforo, subset=["ESTADO"])
             )
             st.dataframe(styler, use_container_width=True, height=520, hide_index=True)
@@ -808,21 +815,43 @@ def vista_mensajero(user):
 
     with tab3:
         df_con = cargar_hoja("CONSIGNACIONES")
-        if not df_con.empty:
-            mis_pagos = df_con[df_con["PLACA"].astype(str).str.upper() == str(user["PLACA_ASIGNADA"]).upper()]
-            if not mis_pagos.empty:
-                cols_c = [c for c in ["ID_PAGO", "FECHA_CONSIGNACION", "QUINCENA", "VALOR_CONSIGNADO", "ID_REGISTRO_RELACIONADO", "OBSERVACIONES"] if c in mis_pagos.columns]
-                st.dataframe(mis_pagos[cols_c], use_container_width=True, hide_index=True)
+        df_rec_m = cargar_hoja("REGISTRO_RECIBOS")
+        placa_u = str(user["PLACA_ASIGNADA"]).upper().strip()
 
-                c1, c2 = st.columns([2, 1])
-                sel_p = c1.selectbox("Selecciona ID de consignación", mis_pagos["ID_PAGO"].tolist(), key="m_ver_pago")
-                fila_p = mis_pagos[mis_pagos["ID_PAGO"].astype(str) == str(sel_p)].iloc[0]
-                if c2.button("👁️ Ver Comprobante", use_container_width=True):
-                    mostrar_soporte_privado(fila_p.get("LINK_COMPROBANTE", ""), f"Transferencia {sel_p} por ${fila_p['VALOR_CONSIGNADO']}")
-            else:
-                st.info("Aún no tienes consignaciones registradas.")
+        total_consig_u = 0
+        if not df_con.empty:
+            mis_pagos = df_con[df_con["PLACA"].astype(str).str.upper().str.strip() == placa_u]
+            total_consig_u = sum(a_numero(v) for v in mis_pagos["VALOR_CONSIGNADO"]) if not mis_pagos.empty else 0
         else:
-            st.info("Aún no hay consignaciones en el sistema.")
+            mis_pagos = pd.DataFrame()
+
+        total_legalizado_u = 0
+        if not df_rec_m.empty:
+            mis_rec_ap = df_rec_m[
+                (df_rec_m["PLACA_ASIGNADA"].astype(str).str.upper().str.strip() == placa_u) &
+                (df_rec_m["ESTADO_AUDITORIA"].astype(str).str.upper().str.strip() == "APROBADO")
+            ]
+            total_legalizado_u = sum(a_numero(v) for v in mis_rec_ap["VALOR"]) if not mis_rec_ap.empty else 0
+
+        pend_legalizar_u = max(0, total_consig_u - total_legalizado_u)
+
+        m_c1, m_c2, m_c3 = st.columns(3)
+        m_c1.metric("🏦 Total Consignado", f"${total_consig_u:,.0f}")
+        m_c2.metric("✅ Legalizado (Aprobado)", f"${total_legalizado_u:,.0f}")
+        m_c3.metric("⏳ Pendiente por Legalizar", f"${pend_legalizar_u:,.0f}")
+        st.markdown("<br>", unsafe_allow_html=True)
+
+        if not mis_pagos.empty:
+            cols_c = [c for c in ["ID_PAGO", "FECHA_CONSIGNACION", "QUINCENA", "VALOR_CONSIGNADO", "ID_REGISTRO_RELACIONADO", "OBSERVACIONES"] if c in mis_pagos.columns]
+            st.dataframe(mis_pagos[cols_c], use_container_width=True, hide_index=True)
+
+            c1, c2 = st.columns([2, 1])
+            sel_p = c1.selectbox("Selecciona ID de consignación", mis_pagos["ID_PAGO"].tolist(), key="m_ver_pago")
+            fila_p = mis_pagos[mis_pagos["ID_PAGO"].astype(str) == str(sel_p)].iloc[0]
+            if c2.button("👁️ Ver Comprobante", use_container_width=True):
+                mostrar_soporte_privado(fila_p.get("LINK_COMPROBANTE", ""), f"Transferencia {sel_p} por ${fila_p['VALOR_CONSIGNADO']}")
+        else:
+            st.info("Aún no tienes consignaciones registradas.")
 
 # ==============================================================================
 # FRAGMENTO DE MONITOREO AUTOMÁTICO (HORA COLOMBIA, SIN INTERRUMPIR AL USUARIO)
@@ -1027,7 +1056,6 @@ def vista_admin(user):
                 placa_m = m_info["PLACA_ASIGNADA"]
                 cel_m = m_info["CELULAR"] if "CELULAR" in m_info else ""
 
-                # Buscar recibos pendientes de ese mensajero
                 opciones_vinc = []
                 mapa_rec = {}
                 if not df_rec.empty:
@@ -1040,7 +1068,6 @@ def vista_admin(user):
                         opciones_vinc.append(lbl)
                         mapa_rec[lbl] = r
 
-                # Selector explícito de Tipo de Movimiento
                 idx_tipo_def = 0 if opciones_vinc else 1
                 tipo_mov = st.radio(
                     "Tipo de movimiento:",
@@ -1084,7 +1111,6 @@ def vista_admin(user):
                     if val_tr <= 0:
                         st.error("El valor transferido debe ser mayor a 0.")
                     else:
-                        # Validación antiduplicados de comprobante bancario
                         st.cache_data.clear()
                         df_con_fresh = cargar_hoja("CONSIGNACIONES")
                         dup_ref = False
