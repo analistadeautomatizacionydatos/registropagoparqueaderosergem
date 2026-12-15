@@ -558,23 +558,25 @@ def render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log):
     total_consig = int(df_liq["CONSIGNADO"].sum()) if not df_liq.empty else 0
     total_gasto = int(df_liq["PARQUEADERO"].sum()) if not df_liq.empty else 0
     pend_legalizar = int(df_liq["PEND_LEGALIZAR"].sum()) if not df_liq.empty else 0
+    saldo_fav_ant_tot = int(df_liq["SALDO_FAV_ANT"].sum()) if not df_liq.empty else 0
     cartera_favor = int(df_liq[df_liq["SALDO_FINAL"] > 0]["SALDO_FINAL"].sum()) if not df_liq.empty else 0
     reembolso_mensajeros = int(abs(df_liq[df_liq["SALDO_FINAL"] < 0]["SALDO_FINAL"].sum())) if not df_liq.empty else 0
+    saldo_neto_flota = cartera_favor - reembolso_mensajeros
 
+    st.markdown("**1. Ejecución de la Quincena (Consignado vs. Legalización)**")
     k1, k2, k3 = st.columns(3)
-    k1.metric("🏦 Total Consignado / Enviado", f"${total_consig:,.0f}")
-    k2.metric("💰 Total Gastado (Aprobado)", f"${total_gasto:,.0f}")
+    k1.metric("🏦 Consignado en Quincena", f"${total_consig:,.0f}")
+    k2.metric("💰 Gastado Aprobado", f"${total_gasto:,.0f}")
     k3.metric("⏳ Pendiente por Legalizar", f"${pend_legalizar:,.0f}")
 
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    f1, f2 = st.columns(2)
-    f1.metric("🔴 Reembolso a Mensajeros (Saldo en Contra)", f"${reembolso_mensajeros:,.0f}")
+    st.markdown("<br>**2. Desglose de Saldos y Cierre de Cartera**")
+    f1, f2, f3, f4 = st.columns(4)
+    f1.metric("📌 Saldos a Favor Ant.", f"${saldo_fav_ant_tot:,.0f}")
     f2.metric("🟢 Saldo a Favor SERGEM", f"${cartera_favor:,.0f}")
+    f3.metric("🔴 Reembolso a Mensajeros", f"${reembolso_mensajeros:,.0f}")
+    f4.metric("⚖️ Saldo Neto Consolidado", f"${saldo_neto_flota:,.0f}")
 
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # KPIs Operativos y Antifraude
+    st.markdown("<br>**3. Control Operativo y Antifraude**")
     rec_q = df_rec[df_rec["QUINCENA"].astype(str).str.strip() == q_sel] if not df_rec.empty else pd.DataFrame()
     tot_rec = len(rec_q)
     aprob = len(rec_q[rec_q["ESTADO_AUDITORIA"] == "APROBADO"]) if not rec_q.empty else 0
