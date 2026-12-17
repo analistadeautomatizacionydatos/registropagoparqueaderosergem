@@ -102,8 +102,8 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-APPS_SCRIPT_URL = st.secrets["APPS_SCRIPT_URL"]
-TELEGRAM_BOT_TOKEN = st.secrets.get("TELEGRAM_BOT_TOKEN", "")
+APPS_SCRIPT_URL = st.secrets["APPS_SCRIPT_URL"].strip()
+TELEGRAM_BOT_TOKEN = str(st.secrets.get("TELEGRAM_BOT_TOKEN", "")).strip()
 TELEGRAM_CHAT_ID = str(st.secrets.get("TELEGRAM_CHAT_ID", "")).strip()
 
 # ==============================================================================
@@ -793,7 +793,11 @@ def mostrar_login():
                 if submit:
                     with st.spinner("Validando credenciales..."):
                         st.cache_data.clear()
-                        df_users = cargar_hoja("USUARIOS")
+                        try:
+                            df_users = cargar_hoja("USUARIOS")
+                        except Exception as e:
+                            st.error(f"Error conectando con Google Sheets. Verifica APPS_SCRIPT_URL en Secrets: {e}")
+                            return
                     if not df_users.empty:
                         df_users["USUARIO"] = df_users["USUARIO"].astype(str).str.strip().str.upper()
                         df_users["CONTRASEÑA"] = df_users["CONTRASEÑA"].astype(str).str.strip()
@@ -1238,12 +1242,17 @@ def vista_mensajero(user):
             st.info("Aún no tienes consignaciones registradas.")
 
 # ==============================================================================
-# FRAGMENTO DE MONITOREO AUTOMÁTICO (MÉTRICAS + ALERTA ESCRITORIO ADMIN)
+# FRAGMENTO DE MONITOREO AUTOMÁTICO (PROTEGIDO CONTRA CORTES TEMPORALES)
 # ==============================================================================
-@st.fragment(run_every="35s")
+@st.fragment(run_every="60s")
 def barra_metricas_en_vivo(es_admin_alerta=False):
-    df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS")
-    buzon = listar_buzon_drive()
+    try:
+        df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS")
+        buzon = listar_buzon_drive()
+    except Exception:
+        st.caption("⏳ Sincronización automática en espera de respuesta de Google Sheets...")
+        return
+
     pend_pago = len(df_rec[df_rec["ESTADO_PAGO"].replace("", "PENDIENTE") == "PENDIENTE"]) if (not df_rec.empty and "ESTADO_PAGO" in df_rec.columns) else len(df_rec)
     rev_man = len(df_rec[df_rec["ESTADO_AUDITORIA"] == "REVISION MANUAL"]) if (not df_rec.empty and "ESTADO_AUDITORIA" in df_rec.columns) else 0
 
