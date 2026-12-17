@@ -1,6 +1,10 @@
 import io
 import re
 import uuid
+import json
+import math
+import struct
+import wave
 import base64
 from urllib.parse import quote
 from datetime import datetime, date, timezone, timedelta
@@ -12,6 +16,7 @@ import pytesseract
 from pyzbar.pyzbar import decode as decode_qr
 from PIL import Image
 import streamlit as st
+import streamlit.components.v1 as components
 
 # ==============================================================================
 # CONFIGURACIÓN DE PÁGINA, HORA COLOMBIA E IDENTIDAD VISUAL SERGEM
@@ -98,6 +103,114 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 APPS_SCRIPT_URL = st.secrets["APPS_SCRIPT_URL"]
+TELEGRAM_BOT_TOKEN = st.secrets.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = str(st.secrets.get("TELEGRAM_CHAT_ID", "")).strip()
+
+# ==============================================================================
+# NOTIFICACIONES: TELEGRAM (CELULAR) + SONIDO / TOAST / ESCRITORIO (PC)
+# ==============================================================================
+def enviar_alerta_telegram(mensaje_html):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return False
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        payload = {
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": mensaje_html,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True
+        }
+        requests.post(url, json=payload, timeout=10)
+        return True
+    except Exception:
+        return False
+
+def generar_sonido_alerta_b64():
+    sr = 16000
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        frames = bytearray()
+        for freq, dur in [(1046.5, 0.14), (1318.5, 0.24)]:
+            n = int(sr * dur)
+            for i in range(n):
+                env = min(1.0, i / 400.0) * max(0.0, 1.0 - (i / float(n)) ** 1.6)
+                val = int(14000 * env * math.sin(2.0 * math.pi * freq * i / sr))
+                frames.extend(struct.pack("<h", val))
+        wf.writeframes(bytes(frames))
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+AUDIO_ALERTA_B64 = generar_sonido_alerta_b64()
+
+def disparar_alerta_escritorio_js(eventos_lista, nonce_id):
+    if not eventos_lista:
+        return
+    primer = eventos_lista[-1]
+    titulo = f"SERGEM Parqueaderos · {primer['titulo']}"
+    cuerpo = (
+        f"({len(eventos_lista)} recibos nuevos) {primer['detalle']}"
+        if len(eventos_lista) > 1
+        else primer["detalle"]
+    )
+    titulo_js = json.dumps(titulo[:90])
+    cuerpo_js = json.dumps(cuerpo[:220])
+    n_cnt = len(eventos_lista)
+
+    html_alert = f"""
+    <audio id="sergem_beep_{nonce_id}" autoplay>
+        <source src="data:audio/wav;base64,{AUDIO_ALERTA_B64}" type="audio/wav">
+    </audio>
+    <script>
+    (function() {{
+        const titulo = {titulo_js};
+        const cuerpo = {cuerpo_js};
+
+        try {{
+            const a = document.getElementById("sergem_beep_{nonce_id}");
+            if (a) {{ a.volume = 0.85; a.play().catch(function(){{}}); }}
+        }} catch(e) {{}}
+        try {{
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (AC) {{
+                const ctx = new AC();
+                const now = ctx.currentTime;
+                [1046.5, 1318.5].forEach(function(freq, idx) {{
+                    const osc = ctx.createOscillator();
+                    const g = ctx.createGain();
+                    osc.type = "sine";
+                    osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+                    g.gain.setValueAtTime(0.18, now + idx * 0.14);
+                    g.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.24);
+                    osc.connect(g); g.connect(ctx.destination);
+                    osc.start(now + idx * 0.14);
+                    osc.stop(now + idx * 0.14 + 0.25);
+                }});
+            }}
+        }} catch(e) {{}}
+
+        function lanzarNotif(win) {{
+            try {{
+                if (win && ("Notification" in win) && win.Notification.permission === "granted") {{
+                    new win.Notification(titulo, {{ body: cuerpo, tag: "sergem_park_{nonce_id}" }});
+                    return true;
+                }}
+            }} catch(e) {{}}
+            return false;
+        }}
+        if (!lanzarNotif(window.parent)) {{ lanzarNotif(window); }}
+
+        try {{
+            const docP = window.parent.document;
+            const origTitle = docP.title.replace(/^🔔\\s*\\(\\d+\\)\\s*/, "");
+            docP.title = "🔔 ({n_cnt}) " + origTitle;
+            setTimeout(function() {{ docP.title = origTitle; }}, 12000);
+        }} catch(e) {{}}
+    }})();
+    </script>
+    """
+    components.html(html_alert, height=0, width=0)
 
 # ==============================================================================
 # CONEXIÓN CON GOOGLE APPS SCRIPT (SHEETS + DRIVE PRIVADO + BUZÓN)
@@ -254,7 +367,6 @@ def estilo_semaforo(val):
 def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        # 1. Hoja Resumen Ejecutivo
         total_consig = int(df_liq["CONSIGNADO"].sum()) if not df_liq.empty else 0
         total_gasto = int(df_liq["PARQUEADERO"].sum()) if not df_liq.empty else 0
         pend_leg = int(df_liq["PEND_LEGALIZAR"].sum()) if not df_liq.empty else 0
@@ -296,13 +408,11 @@ def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
             res_flota = df_liq.groupby("FLOTA")[["CONSIGNADO", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FINAL"]].sum().reset_index()
             res_flota.to_excel(writer, sheet_name="Resumen_Ejecutivo", startrow=22, index=False)
 
-        # 2. Hoja Liquidación Quincenal
         df_liq_exp = df_liq.copy()
         if not df_liq_exp.empty:
             df_liq_exp["%_LEGALIZADO"] = df_liq_exp["%_LEGALIZADO"] / 100.0
         df_liq_exp.to_excel(writer, sheet_name="Liquidacion_Quincenal", index=False)
 
-        # 3. Hoja Matriz Diaria
         if not df_rec_q.empty:
             rec_ap = df_rec_q[df_rec_q["ESTADO_AUDITORIA"].astype(str).str.upper() == "APROBADO"].copy()
             if not rec_ap.empty:
@@ -323,7 +433,6 @@ def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
         else:
             pd.DataFrame({"Info": ["Sin recibos en esta quincena"]}).to_excel(writer, sheet_name="Matriz_Diaria", index=False)
 
-        # 4. Hoja Detalle de Recibos
         cols_det = [c for c in ["ID_REGISTRO", "FECHA_RECIBO", "MENSAJERO", "PLACA_ASIGNADA", "PLACA_RECIBO", "N_FACTURA", "VALOR", "ESTADO_AUDITORIA", "ESTADO_PAGO"] if c in df_rec_q.columns]
         if not df_rec_q.empty and cols_det:
             df_det = df_rec_q[cols_det].copy()
@@ -333,15 +442,11 @@ def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
         else:
             pd.DataFrame({"Info": ["Sin recibos registrados en esta quincena"]}).to_excel(writer, sheet_name="Detalle_Recibos", index=False)
 
-        # Aplicar estilos corporativos SERGEM con openpyxl
         from openpyxl.styles import Font, PatternFill, Alignment
         wb = writer.book
         fill_azul = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
-        fill_gris = PatternFill(start_color="E6E9EF", end_color="E6E9EF", fill_type="solid")
         font_blanco = Font(bold=True, color="FFFFFF")
-        font_bold = Font(bold=True, color="1B365D")
 
-        # Estilo Resumen_Ejecutivo
         ws_res = wb["Resumen_Ejecutivo"]
         ws_res.column_dimensions["A"].width = 45
         ws_res.column_dimensions["B"].width = 22
@@ -365,7 +470,6 @@ def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
             for c in range(2, 6):
                 ws_res.cell(row=r, column=c).number_format = "$#,##0"
 
-        # Estilo Liquidacion_Quincenal
         ws_liq = wb["Liquidacion_Quincenal"]
         for c in range(1, ws_liq.max_column + 1):
             cell = ws_liq.cell(row=1, column=c)
@@ -379,7 +483,6 @@ def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
             if ws_liq.max_column >= 7:
                 ws_liq.cell(row=r, column=7).number_format = "0.0%"
 
-        # Estilo Matriz_Diaria y Detalle_Recibos
         for nombre_hoja in ["Matriz_Diaria", "Detalle_Recibos"]:
             ws = wb[nombre_hoja]
             for c in range(1, ws.max_column + 1):
@@ -659,6 +762,12 @@ if "msg_exito_recibo" not in st.session_state:
     st.session_state.msg_exito_recibo = None
 if "ultimo_whatsapp" not in st.session_state:
     st.session_state.ultimo_whatsapp = None
+if "ultimo_recibo_visto" not in st.session_state:
+    st.session_state.ultimo_recibo_visto = None
+if "alerta_escritorio_pendiente" not in st.session_state:
+    st.session_state.alerta_escritorio_pendiente = None
+if "alerta_nonce" not in st.session_state:
+    st.session_state.alerta_nonce = 0
 
 # ==============================================================================
 # SISTEMA DE LOGIN
@@ -1039,6 +1148,18 @@ def vista_mensajero(user):
                                         agregar_fila_sheet("REGISTRO_RECIBOS", nueva_fila)
                                         registrar_log(user["USUARIO"], user["ROL"], "CARGA_RECIBO", f"ID {id_reg} | Factura {fac_limpia} | Placa {placa_leida} | ${valor:,}")
 
+                                        icono_est = "✅" if estado_aud == "APROBADO" else "⚠️"
+                                        msg_tg = (
+                                            f"<b>📥 Nuevo Recibo de Parqueadero</b>\n\n"
+                                            f"👤 <b>Mensajero:</b> {user['NOMBRE_COMPLETO']}\n"
+                                            f"🏍️ <b>Placa:</b> {placa_asig} (Leída: {placa_leida})\n"
+                                            f"🧾 <b>Factura:</b> {fac_limpia}\n"
+                                            f"💰 <b>Valor:</b> ${valor:,.0f}\n"
+                                            f"{icono_est} <b>Auditoría:</b> {estado_aud}\n\n"
+                                            f"🔗 <a href='https://registropagoparqueaderosergem-7ekcgiqo94da3vmybqgmjp.streamlit.app/'>Abrir Panel SERGEM</a>"
+                                        )
+                                        enviar_alerta_telegram(msg_tg)
+
                                         if estado_aud == "APROBADO":
                                             try:
                                                 conciliar_anticipos_backend(user["USUARIO"], user["ROL"], placa_asig)
@@ -1117,14 +1238,37 @@ def vista_mensajero(user):
             st.info("Aún no tienes consignaciones registradas.")
 
 # ==============================================================================
-# FRAGMENTO DE MONITOREO AUTOMÁTICO
+# FRAGMENTO DE MONITOREO AUTOMÁTICO (MÉTRICAS + ALERTA ESCRITORIO ADMIN)
 # ==============================================================================
-@st.fragment(run_every=60)
-def barra_metricas_en_vivo():
-    df_rec = cargar_hoja("REGISTRO_RECIBOS")
+@st.fragment(run_every="35s")
+def barra_metricas_en_vivo(es_admin_alerta=False):
+    df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS")
     buzon = listar_buzon_drive()
     pend_pago = len(df_rec[df_rec["ESTADO_PAGO"].replace("", "PENDIENTE") == "PENDIENTE"]) if (not df_rec.empty and "ESTADO_PAGO" in df_rec.columns) else len(df_rec)
     rev_man = len(df_rec[df_rec["ESTADO_AUDITORIA"] == "REVISION MANUAL"]) if (not df_rec.empty and "ESTADO_AUDITORIA" in df_rec.columns) else 0
+
+    if es_admin_alerta:
+        total_r = len(df_rec)
+        if total_r > 0:
+            ult = df_rec.iloc[-1]
+            firma_r = (total_r, str(ult.get("ID_REGISTRO", "")))
+            if st.session_state.ultimo_recibo_visto is None:
+                st.session_state.ultimo_recibo_visto = firma_r
+            elif firma_r != st.session_state.ultimo_recibo_visto:
+                prev_n = st.session_state.ultimo_recibo_visto[0]
+                diff = max(1, total_r - prev_n)
+                nuevos = df_rec.tail(min(diff, 3))
+                st.session_state.ultimo_recibo_visto = firma_r
+                evs = [
+                    {
+                        "titulo": "Nuevo Recibo",
+                        "detalle": f"{r.get('MENSAJERO', '')} · {r.get('N_FACTURA', '')} · ${r.get('VALOR', '')}"
+                    }
+                    for _, r in nuevos.iterrows()
+                ]
+                st.session_state.alerta_nonce += 1
+                st.session_state.alerta_escritorio_pendiente = (st.session_state.alerta_nonce, evs)
+                st.rerun(scope="app")
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("📥 En Buzón Transferencias", len(buzon))
@@ -1209,8 +1353,15 @@ def vista_admin(user):
         if st.button("🔄 Sincronizar Ahora", type="primary", use_container_width=True):
             sincronizar_datos()
 
-    barra_metricas_en_vivo()
+    barra_metricas_en_vivo(es_admin_alerta=True)
     st.markdown("<br>", unsafe_allow_html=True)
+
+    if st.session_state.alerta_escritorio_pendiente is not None:
+        nonce_al, evs_al = st.session_state.alerta_escritorio_pendiente
+        for ev in evs_al:
+            st.toast(f"🔔 **{ev['titulo']}**: {ev['detalle']}", icon="📥")
+        disparar_alerta_escritorio_js(evs_al, nonce_al)
+        st.session_state.alerta_escritorio_pendiente = None
 
     if st.session_state.ultimo_whatsapp:
         wa = st.session_state.ultimo_whatsapp
@@ -1541,6 +1692,7 @@ def vista_admin(user):
 if st.session_state.user is None:
     mostrar_login()
 else:
+    rol_actual = str(st.session_state.user["ROL"]).upper().strip()
     with st.sidebar:
         st.image("sergemLogo.png", width=180)
         st.markdown("---")
@@ -1552,7 +1704,79 @@ else:
             st.session_state.ultimo_whatsapp = None
             st.rerun()
 
-    rol_actual = str(st.session_state.user["ROL"]).upper().strip()
+        if rol_actual == "ADMIN":
+            st.divider()
+            st.caption("🔔 **Alertas en Escritorio y Sonido:**")
+            components.html(f"""
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 2px 0;">
+                <button id="btnActivarAlertasPark" style="width:100%; background:#1B365D; color:#FFF; border:none; border-radius:7px; padding:8px 10px; font-size:12.5px; font-weight:600; cursor:pointer; margin-bottom:6px;">
+                    🔔 Activar Alertas y Sonido
+                </button>
+                <div id="estadoAlertasPark" style="font-size:11.5px; color:#475569; text-align:center;">Verificando permisos...</div>
+            </div>
+            <audio id="testBeepPark" preload="auto">
+                <source src="data:audio/wav;base64,{AUDIO_ALERTA_B64}" type="audio/wav">
+            </audio>
+            <script>
+            (function() {{
+                const btn = document.getElementById("btnActivarAlertasPark");
+                const stEl = document.getElementById("estadoAlertasPark");
+                const audio = document.getElementById("testBeepPark");
+
+                function getNotifObj() {{
+                    try {{ if (window.parent && "Notification" in window.parent) return window.parent.Notification; }} catch(e) {{}}
+                    if ("Notification" in window) return window.Notification;
+                    return null;
+                }}
+
+                function actualizarUI() {{
+                    const N = getNotifObj();
+                    if (!N) {{
+                        stEl.innerHTML = "⚠️ Navegador sin soporte de escritorio (solo sonido).";
+                        return;
+                    }}
+                    if (N.permission === "granted") {{
+                        btn.innerText = "🔊 Probar Alerta y Sonido";
+                        btn.style.background = "#1E4620";
+                        stEl.innerHTML = "✅ Alertas activas (funciona minimizado)";
+                        stEl.style.color = "#1E4620";
+                    }} else if (N.permission === "denied") {{
+                        btn.innerText = "🔇 Permiso bloqueado en Chrome";
+                        btn.style.background = "#64748B";
+                        stEl.innerHTML = "Habilita notificaciones en el candado de la URL.";
+                        stEl.style.color = "#9C0006";
+                    }} else {{
+                        btn.innerText = "🔔 Activar Alertas y Sonido";
+                        btn.style.background = "#1B365D";
+                        stEl.innerHTML = "Haz clic una vez para recibir avisos minimizado.";
+                    }}
+                }}
+
+                function sonar() {{
+                    try {{ audio.currentTime = 0; audio.volume = 0.85; audio.play().catch(function(){{}}); }} catch(e) {{}}
+                }}
+
+                btn.addEventListener("click", function() {{
+                    sonar();
+                    const N = getNotifObj();
+                    if (!N) return;
+                    if (N.permission === "granted") {{
+                        try {{ new N("SERGEM Parqueaderos · Alertas Activas", {{ body: "Las notificaciones de escritorio y sonido funcionan correctamente." }}); }} catch(e) {{}}
+                    }} else {{
+                        N.requestPermission().then(function(p) {{
+                            actualizarUI();
+                            if (p === "granted") {{
+                                try {{ new N("SERGEM Parqueaderos · Alertas Activadas", {{ body: "Recibirás avisos aquí aunque minimices el navegador." }}); }} catch(e) {{}}
+                            }}
+                        }});
+                    }}
+                }});
+
+                actualizarUI();
+            }})();
+            </script>
+            """, height=76)
+
     if rol_actual == "ADMIN":
         vista_admin(st.session_state.user)
     elif rol_actual == "GERENCIA":
