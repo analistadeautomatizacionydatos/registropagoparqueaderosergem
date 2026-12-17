@@ -187,6 +187,17 @@ def marcar_recibo_pagado(id_registro, id_pago_archivo):
     resp.raise_for_status()
     return resp.json().get("ok", False)
 
+def conciliar_anticipos_backend(usuario, rol, placa=""):
+    payload = {
+        "accion": "conciliar_anticipos",
+        "usuario": str(usuario),
+        "rol": str(rol),
+        "placa": str(placa).upper().strip()
+    }
+    resp = requests.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    resp.raise_for_status()
+    return resp.json()
+
 def registrar_log(usuario, rol, evento, detalle):
     try:
         payload = {
@@ -755,7 +766,6 @@ def vista_mensajero(user):
                                 st.error("Verifica que el valor sea mayor a 0 y que el número de factura y la placa no estén vacíos.")
                             else:
                                 with st.spinner("Validando duplicados en tiempo real y guardando..."):
-                                    # Lectura directa sin caché para evitar envíos duplicados por doble clic
                                     df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS")
                                     cufe_limpio = str(datos["cufe"]).strip()
                                     fac_limpia = str(n_fac).strip().upper()
@@ -804,6 +814,13 @@ def vista_mensajero(user):
                                         ]
                                         agregar_fila_sheet("REGISTRO_RECIBOS", nueva_fila)
                                         registrar_log(user["USUARIO"], user["ROL"], "CARGA_RECIBO", f"ID {id_reg} | Factura {fac_limpia} | Placa {placa_leida} | ${valor:,}")
+
+                                        if estado_aud == "APROBADO":
+                                            try:
+                                                conciliar_anticipos_backend(user["USUARIO"], user["ROL"], placa_asig)
+                                            except Exception:
+                                                pass
+
                                         st.cache_data.clear()
 
                                         st.session_state.msg_exito_recibo = (
@@ -971,7 +988,7 @@ def vista_admin(user):
     barra_metricas_en_vivo()
     st.markdown("<br>", unsafe_allow_html=True)
 
-    # Aviso persistente de WhatsApp en la parte superior para que nunca se pierda
+    # Aviso persistente de WhatsApp en la parte superior
     if st.session_state.ultimo_whatsapp:
         wa = st.session_state.ultimo_whatsapp
         with st.container(border=True):
@@ -1009,9 +1026,25 @@ def vista_admin(user):
         render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log)
 
     # --------------------------------------------------------------------------
-    # TAB 2: PROCESAR PAGOS (CON VISTA PREVIA DE RECIBOS A CRUZAR)
+    # TAB 2: PROCESAR PAGOS (CONCILIACIÓN + VISTA PREVIA DE RECIBOS A CRUZAR)
     # --------------------------------------------------------------------------
     with t_pagos:
+        if st.button("🔄 Cruzar Anticipos Pendientes Ahora", use_container_width=True):
+            with st.spinner("Buscando y cruzando recibos aprobados contra anticipos generales..."):
+                res_c = conciliar_anticipos_backend(user["USUARIO"], user["ROL"])
+            if res_c.get("ok"):
+                cant = res_c.get("cruzados", 0)
+                if cant > 0:
+                    st.success(f"✅ Se cruzaron automáticamente **{cant}** recibo(s): " + ", ".join(res_c.get("detalle", [])))
+                    st.cache_data.clear()
+                    st.rerun()
+                else:
+                    st.info("No se encontraron recibos aprobados pendientes que coincidan con un anticipo general disponible.")
+            else:
+                st.error(f"No se pudo completar la conciliación: {res_c.get('error')}")
+
+        st.markdown("---")
+
         origen = st.radio(
             "¿De dónde deseas tomar el comprobante de transferencia?",
             ["📥 Desde Buzón de Drive", "📤 Subir comprobante manualmente"],
@@ -1112,7 +1145,6 @@ def vista_admin(user):
                             default=opciones_vinc[:1],
                             key=f"pago_vinc_{k_suf}_{placa_m}"
                         )
-                        # Vista previa rápida del recibo seleccionado antes de cruzar
                         if sel_vincs:
                             cols_prev = st.columns(min(len(sel_vincs), 3))
                             for idx_pv, lbl_pv in enumerate(sel_vincs[:3]):
@@ -1213,7 +1245,7 @@ def vista_admin(user):
                                 st.rerun()
 
     # --------------------------------------------------------------------------
-    # TAB 3: RECIBOS EN LA NUBE (AUDITORÍA + VISTA PREVIA PRIVADA)
+    # TAB 3: RECIBOS EN LA NUBE (AUDITORÍA + CONCILIACIÓN AL APROBAR)
     # --------------------------------------------------------------------------
     with t_recibos:
         if df_rec.empty:
@@ -1256,6 +1288,11 @@ def vista_admin(user):
                 if st.button("Actualizar Estado", type="primary", use_container_width=True):
                     if actualizar_estado_recibo(id_aud, nuevo_est):
                         registrar_log(user["USUARIO"], user["ROL"], "CAMBIO_ESTADO", f"ID {id_aud} cambiado a {nuevo_est}")
+                        if nuevo_est == "APROBADO":
+                            try:
+                                conciliar_anticipos_backend(user["USUARIO"], user["ROL"])
+                            except Exception:
+                                pass
                         st.cache_data.clear()
                         st.success(f"Registro {id_aud} actualizado a {nuevo_est}.")
                         st.rerun()
