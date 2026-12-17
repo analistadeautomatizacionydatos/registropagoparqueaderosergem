@@ -1786,6 +1786,19 @@ else:
             </script>
             """, height=76)
 
+            if st.button("📲 Probar Telegram", use_container_width=True, key="btn_test_tg"):
+                hora_p = ahora_colombia().strftime("%Y-%m-%d %H:%M:%S")
+                msg_prueba = (
+                    f"<b>✅ Prueba de Conexión SERGEM</b>\n\n"
+                    f"El bot de Telegram para <b>Control de Parqueaderos Envigado</b> está activo.\n"
+                    f"👤 <b>Solicitado por:</b> {st.session_state.user['NOMBRE_COMPLETO']}\n"
+                    f"🕒 <b>Hora (COL):</b> {hora_p}"
+                )
+                if enviar_alerta_telegram(msg_prueba):
+                    st.success("✅ Mensaje de prueba enviado al celular.")
+                else:
+                    st.error("❌ No se pudo enviar. Revisa TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID en Secrets.")
+
     if rol_actual == "ADMIN":
         vista_admin(st.session_state.user)
     elif rol_actual == "GERENCIA":
