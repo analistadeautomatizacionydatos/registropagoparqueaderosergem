@@ -316,15 +316,18 @@ def agregar_fila_sheet(hoja, fila):
     if not res.get("ok"):
         raise RuntimeError(res.get("error", "Error guardando en Google Sheets"))
 
-def actualizar_estado_recibo(id_registro, nuevo_estado):
+def actualizar_estado_recibo(id_registro, nuevo_estado, nota="", usuario="", placa_recibo=""):
     payload = {
         "accion": "actualizar_estado",
-        "id_registro": str(id_registro),
-        "nuevo_estado": nuevo_estado
+        "id_registro": str(id_registro).strip(),
+        "nuevo_estado": nuevo_estado,
+        "nota": str(nota).strip(),
+        "usuario": str(usuario).strip(),
+        "placa_recibo": str(placa_recibo).upper().strip(),
     }
     resp = HTTP.post(APPS_SCRIPT_URL, json=payload, timeout=30)
     resp.raise_for_status()
-    return resp.json().get("ok", False)
+    return resp.json()
 
 def marcar_recibo_pagado(id_registro, id_pago_archivo):
     payload = {
@@ -336,12 +339,14 @@ def marcar_recibo_pagado(id_registro, id_pago_archivo):
     resp.raise_for_status()
     return resp.json().get("ok", False)
 
-def conciliar_anticipos_backend(usuario, rol, placa="", async_bg=False):
+def conciliar_anticipos_backend(usuario, rol, placa="", id_registro="", id_pago="", async_bg=False):
     payload = {
         "accion": "conciliar_anticipos",
         "usuario": str(usuario),
         "rol": str(rol),
-        "placa": str(placa).upper().strip()
+        "placa": str(placa).upper().strip(),
+        "id_registro": str(id_registro).strip(),
+        "id_pago": str(id_pago).strip(),
     }
     if async_bg:
         threading.Thread(target=_post_bg, args=(APPS_SCRIPT_URL, payload, 25), daemon=True).start()
@@ -392,6 +397,31 @@ def a_numero(val):
     dig = re.sub(r"\D", "", limpio)
     num = int(dig) if dig.isdigit() else 0
     return -num if neg else num
+
+def extraer_saldo_disponible_consig(rel_raw, val_consig):
+    """Devuelve el saldo disponible de una consignación (ANTICIPO_GENERAL o saldo a favor remanente)."""
+    s = str(rel_raw or "").strip()
+    if s.upper() == "ANTICIPO_GENERAL":
+        return a_numero(val_consig)
+    m = re.search(r"Saldo\s+(?:a\s+favor|anticipo)\s*:\s*\$?\s*([\d\.,]+)", s, re.IGNORECASE)
+    if m:
+        return a_numero(m.group(1))
+    return 0
+
+def obtener_saldos_disponibles_df(df_con, placa=""):
+    """Filtra consignaciones que aún tienen saldo disponible para cruzar."""
+    if df_con.empty or "ID_REGISTRO_RELACIONADO" not in df_con.columns:
+        return pd.DataFrame()
+    df_tmp = df_con.copy()
+    if placa:
+        df_tmp = df_tmp[df_tmp["PLACA"].astype(str).str.upper().str.strip() == str(placa).upper().strip()]
+    if df_tmp.empty:
+        return pd.DataFrame()
+    df_tmp["SALDO_DISPONIBLE"] = [
+        extraer_saldo_disponible_consig(r.get("ID_REGISTRO_RELACIONADO", ""), r.get("VALOR_CONSIGNADO", 0))
+        for _, r in df_tmp.iterrows()
+    ]
+    return df_tmp[df_tmp["SALDO_DISPONIBLE"] > 0].copy()
 
 def estilo_semaforo(val):
     v = str(val).upper()
@@ -1054,6 +1084,8 @@ for key_def, val_def in [
     ("recibo_admin_key", 0),
     ("msg_exito_recibo", None),
     ("msg_exito_recibo_admin", None),
+    ("msg_auditoria", None),
+    ("msg_cruce_pagos", None),
     ("ultimo_mensajero_recibo_admin", None),
     ("ultimo_whatsapp", None),
     ("ultimo_recibo_visto", None),
@@ -1660,17 +1692,40 @@ def vista_admin(user):
     # TAB 2: PROCESAR PAGOS (CON CONFIRMACIÓN Y ANTI-DOBLE CLIC)
     # --------------------------------------------------------------------------
     with t_pagos:
+        if st.session_state.msg_cruce_pagos:
+            tipo_msg, txt_msg = st.session_state.msg_cruce_pagos
+            if tipo_msg == "success":
+                st.success(txt_msg)
+            else:
+                st.info(txt_msg)
+            st.session_state.msg_cruce_pagos = None
+
         if st.button("🔄 Cruzar Anticipos Pendientes Ahora", use_container_width=True):
-            with st.spinner("Buscando y cruzando recibos aprobados contra anticipos generales..."):
+            with st.spinner("Buscando y cruzando recibos aprobados contra anticipos y saldos a favor..."):
                 res_c = conciliar_anticipos_backend(user["USUARIO"], user["ROL"])
             if res_c.get("ok"):
                 cant = res_c.get("cruzados", 0)
+                pend_rev = 0
+                if not df_rec.empty and "ESTADO_AUDITORIA" in df_rec.columns:
+                    est_pag_s = df_rec["ESTADO_PAGO"].replace("", "PENDIENTE") if "ESTADO_PAGO" in df_rec.columns else pd.Series(["PENDIENTE"] * len(df_rec))
+                    pend_rev = int(((df_rec["ESTADO_AUDITORIA"].astype(str).str.upper().str.strip() == "REVISION MANUAL") & (est_pag_s.astype(str).str.upper().str.strip() != "PAGADO")).sum())
+                nota_rev = (
+                    f" Nota: hay **{pend_rev}** recibo(s) en **REVISION MANUAL** pendientes; apruébalos con nota en **🔍 Recibos en la Nube** para cruzarlos."
+                    if pend_rev > 0 else ""
+                )
                 if cant > 0:
-                    st.success(f"✅ Se cruzaron automáticamente **{cant}** recibo(s): " + ", ".join(res_c.get("detalle", [])))
+                    st.session_state.msg_cruce_pagos = (
+                        "success",
+                        f"✅ Se cruzaron automáticamente **{cant}** recibo(s): " + " | ".join(res_c.get("detalle", [])) + nota_rev
+                    )
                     st.cache_data.clear()
                     st.rerun()
                 else:
-                    st.info("No se encontraron recibos aprobados pendientes que coincidan con un anticipo general disponible.")
+                    st.session_state.msg_cruce_pagos = (
+                        "info",
+                        "No se encontraron recibos aprobados pendientes que coincidan con un anticipo o saldo a favor disponible." + nota_rev
+                    )
+                    st.rerun()
             else:
                 st.error(f"No se pudo completar la conciliación: {res_c.get('error')}")
 
@@ -2031,6 +2086,16 @@ def vista_admin(user):
     # TAB 4: RECIBOS EN LA NUBE
     # --------------------------------------------------------------------------
     with t_recibos:
+        if st.session_state.msg_auditoria:
+            tipo_a, txt_a = st.session_state.msg_auditoria
+            if tipo_a == "success":
+                st.success(txt_a)
+            elif tipo_a == "warning":
+                st.warning(txt_a)
+            else:
+                st.info(txt_a)
+            st.session_state.msg_auditoria = None
+
         st.caption("¿Un mensajero no pudo subir un recibo por falta de memoria o fallas en el celular? Usa la pestaña **📤 Subir Recibo Manual**.")
         if df_rec.empty:
             st.info("No hay recibos registrados todavía.")
@@ -2047,36 +2112,212 @@ def vista_admin(user):
 
             cols_rec = [c for c in [
                 "ID_REGISTRO", "FECHA_RECIBO", "MENSAJERO", "PLACA_ASIGNADA", "PLACA_RECIBO",
-                "N_FACTURA", "VALOR", "ESTADO_AUDITORIA", "ESTADO_PAGO"
+                "N_FACTURA", "VALOR", "ESTADO_AUDITORIA", "ESTADO_PAGO", "OBSERVACIONES"
             ] if c in df_show.columns]
             styler = df_show[cols_rec].style.map(estilo_semaforo, subset=[c for c in ["ESTADO_AUDITORIA", "ESTADO_PAGO"] if c in cols_rec])
             st.dataframe(styler, use_container_width=True, hide_index=True)
 
             st.markdown("---")
-            col_vis, col_aud = st.columns(2)
+            st.markdown("### ⚖️ Revisión Manual, Nota y Cruce Directo")
+
+            # Priorizar cola: 1) REVISION MANUAL pendientes, 2) PENDIENTE de pago, 3) resto
+            df_ord = df_rec.copy()
+            df_ord["_EST_AUD"] = df_ord["ESTADO_AUDITORIA"].astype(str).str.upper().str.strip()
+            df_ord["_EST_PAG"] = (
+                df_ord["ESTADO_PAGO"].replace("", "PENDIENTE").astype(str).str.upper().str.strip()
+                if "ESTADO_PAGO" in df_ord.columns else "PENDIENTE"
+            )
+            def _prio_rec(row):
+                if row["_EST_AUD"] == "REVISION MANUAL" and row["_EST_PAG"] != "PAGADO":
+                    return 0
+                if row["_EST_AUD"] == "REVISION MANUAL":
+                    return 1
+                if row["_EST_PAG"] != "PAGADO":
+                    return 2
+                return 3
+            df_ord["_PRIO"] = df_ord.apply(_prio_rec, axis=1)
+            df_ord = df_ord.sort_values(["_PRIO", "FECHA_RECIBO"], ascending=[True, False])
+
+            opciones_rec = []
+            mapa_rec_aud = {}
+            for _, r_opt in df_ord.iterrows():
+                rid_o = str(r_opt["ID_REGISTRO"]).strip()
+                est_a_o = r_opt["_EST_AUD"]
+                est_p_o = r_opt["_EST_PAG"]
+                icono_o = "⚠️" if est_a_o == "REVISION MANUAL" else ("⏳" if est_p_o != "PAGADO" else "✅")
+                lbl_o = f"{icono_o} {rid_o} | {r_opt.get('MENSAJERO', '')} | {r_opt.get('N_FACTURA', '')} | {r_opt.get('VALOR', '')} | {est_a_o} · {est_p_o}"
+                opciones_rec.append(rid_o)
+                mapa_rec_aud[rid_o] = lbl_o
+
+            id_sel_aud = st.selectbox(
+                "Selecciona el recibo a revisar / auditar (prioriza Revisión Manual y Pendientes):",
+                options=opciones_rec,
+                format_func=lambda x: mapa_rec_aud[x],
+                key="adm_aud_unificado_id"
+            )
+
+            fila_sel_aud = df_rec[df_rec["ID_REGISTRO"].astype(str).str.strip() == id_sel_aud].iloc[0]
+            est_aud_act = str(fila_sel_aud.get("ESTADO_AUDITORIA", "")).upper().strip()
+            est_pag_act = str(fila_sel_aud.get("ESTADO_PAGO", "") or "PENDIENTE").upper().strip()
+            placa_asig_aud = str(fila_sel_aud.get("PLACA_ASIGNADA", "")).upper().strip()
+            placa_rec_aud = str(fila_sel_aud.get("PLACA_RECIBO", "")).upper().strip()
+            valor_rec_aud = a_numero(fila_sel_aud.get("VALOR", 0))
+            obs_act_aud = str(fila_sel_aud.get("OBSERVACIONES", "")).strip()
+
+            df_saldos_disp = obtener_saldos_disponibles_df(df_con, placa=placa_asig_aud)
+            df_saldos_cubren = (
+                df_saldos_disp[df_saldos_disp["SALDO_DISPONIBLE"] >= valor_rec_aud].copy()
+                if (not df_saldos_disp.empty and valor_rec_aud > 0)
+                else pd.DataFrame()
+            )
+
+            col_vis, col_aud = st.columns([1.05, 1.25])
 
             with col_vis:
-                st.markdown("**👁️ Ver soportes en ventana privada:**")
-                id_ver = st.selectbox("Selecciona ID Registro", df_rec["ID_REGISTRO"].tolist(), key="adm_ver_id")
-                fila_v = df_rec[df_rec["ID_REGISTRO"].astype(str) == str(id_ver)].iloc[0]
-                b1, b2 = st.columns(2)
-                if b1.button("👁️ Ver Recibo Parqueadero", use_container_width=True):
-                    mostrar_soporte_privado(fila_v.get("LINK_FOTO_DRIVE", ""), f"Recibo {fila_v['N_FACTURA']} - {fila_v['MENSAJERO']}")
-                if b2.button("👁️ Ver Soporte de Pago", use_container_width=True):
-                    mostrar_soporte_privado(fila_v.get("LINK_PAGO", ""), f"Soporte Pago - ID {id_ver}")
+                with st.container(border=True):
+                    st.markdown(f"**📄 Resumen del recibo `{id_sel_aud}`**")
+                    st.markdown(
+                        f"- **Mensajero:** {fila_sel_aud.get('MENSAJERO', '')}\n"
+                        f"- **Factura:** `{fila_sel_aud.get('N_FACTURA', '')}` | **Fecha:** `{fila_sel_aud.get('FECHA_RECIBO', '')}`\n"
+                        f"- **Valor:** **${valor_rec_aud:,.0f}**\n"
+                        f"- **Placa asignada:** `{placa_asig_aud}` | **Placa leída (OCR):** `{placa_rec_aud}`\n"
+                        f"- **Estado actual:** `{est_aud_act}` | **Pago:** `{est_pag_act}`"
+                    )
+                    if obs_act_aud:
+                        st.caption(f"📝 **Observaciones actuales:** {obs_act_aud}")
+
+                    b1, b2 = st.columns(2)
+                    if b1.button("👁️ Ver Recibo", use_container_width=True, key=f"btn_ver_rec_{id_sel_aud}"):
+                        mostrar_soporte_privado(
+                            fila_sel_aud.get("LINK_FOTO_DRIVE", ""),
+                            f"Recibo {fila_sel_aud.get('N_FACTURA', '')} - {fila_sel_aud.get('MENSAJERO', '')}"
+                        )
+                    if b2.button("👁️ Ver Soporte Pago", use_container_width=True, key=f"btn_ver_pag_{id_sel_aud}"):
+                        mostrar_soporte_privado(
+                            fila_sel_aud.get("LINK_PAGO", ""),
+                            f"Soporte Pago - ID {id_sel_aud}"
+                        )
+
+                    if est_pag_act != "PAGADO":
+                        if not df_saldos_cubren.empty:
+                            st.success(f"💳 Hay **{len(df_saldos_cubren)}** anticipo(s) / saldo(s) a favor en `{placa_asig_aud}` que cubren **${valor_rec_aud:,.0f}**:")
+                            for _, s_row in df_saldos_cubren.iterrows():
+                                st.caption(
+                                    f"• `{s_row.get('ID_PAGO', '')}` ({s_row.get('FECHA_CONSIGNACION', '')}) — "
+                                    f"Disponible: **${int(s_row['SALDO_DISPONIBLE']):,.0f}** | {s_row.get('OBSERVACIONES', '')}"
+                                )
+                        elif not df_saldos_disp.empty:
+                            tot_disp = int(df_saldos_disp["SALDO_DISPONIBLE"].sum())
+                            st.warning(f"💳 `{placa_asig_aud}` tiene saldo disponible de **${tot_disp:,.0f}**, pero no alcanza para cubrir **${valor_rec_aud:,.0f}** en un solo pago.")
+                        else:
+                            st.info(f"Sin anticipos ni saldos a favor disponibles para `{placa_asig_aud}`.")
 
             with col_aud:
-                st.markdown("**✏️ Cambiar estado de auditoría:**")
-                id_aud = st.selectbox("ID Registro a auditar", df_rec["ID_REGISTRO"].tolist(), key="adm_aud_id")
-                nuevo_est = st.selectbox("Nuevo Estado", ["APROBADO", "RECHAZADO", "REVISION MANUAL"])
-                if st.button("Actualizar Estado", type="primary", use_container_width=True):
-                    if actualizar_estado_recibo(id_aud, nuevo_est):
-                        registrar_log(user["USUARIO"], user["ROL"], "CAMBIO_ESTADO", f"ID {id_aud} cambiado a {nuevo_est}", async_bg=True)
-                        if nuevo_est == "APROBADO":
-                            conciliar_anticipos_backend(user["USUARIO"], user["ROL"], async_bg=True)
-                        st.cache_data.clear()
-                        st.success(f"Registro {id_aud} actualizado a {nuevo_est}.")
-                        st.rerun()
+                with st.container(border=True):
+                    st.markdown("**✏️ Dictamen de auditoría y cruce**")
+                    opciones_est = ["APROBADO", "RECHAZADO", "REVISION MANUAL"]
+                    idx_est_sug = 0 if est_aud_act == "REVISION MANUAL" else (opciones_est.index(est_aud_act) if est_aud_act in opciones_est else 0)
+                    nuevo_est = st.selectbox("Nuevo Estado", opciones_est, index=idx_est_sug, key=f"aud_est_{id_sel_aud}")
+
+                    placa_a_guardar = ""
+                    if placa_rec_aud != placa_asig_aud:
+                        st.warning(f"Diferencia de placa: leída `{placa_rec_aud}` vs asignada `{placa_asig_aud}`.")
+                        usar_asig = st.checkbox(
+                            f"Corregir placa leída a la placa asignada (`{placa_asig_aud}`) por error de OCR",
+                            value=False,
+                            key=f"aud_fix_pla_{id_sel_aud}"
+                        )
+                        if usar_asig:
+                            placa_a_guardar = placa_asig_aud
+                        else:
+                            placa_edit = st.text_input(
+                                "O escribe la placa correcta del recibo (opcional):",
+                                value=placa_rec_aud,
+                                key=f"aud_pla_txt_{id_sel_aud}"
+                            ).upper().strip()
+                            if placa_edit and placa_edit != placa_rec_aud:
+                                placa_a_guardar = placa_edit
+
+                    nota_req = (est_aud_act == "REVISION MANUAL" and nuevo_est in ["APROBADO", "RECHAZADO"])
+                    nota_aud = st.text_area(
+                        "Nota / Justificación de auditoría" + (" *" if nota_req else " (opcional)"),
+                        placeholder="Ej: Error OCR (la tirilla sí dice GDY873) / Se autoriza recibo de moto prestada por mantenimiento...",
+                        height=80,
+                        key=f"aud_nota_{id_sel_aud}"
+                    ).strip()
+
+                    cruzar_al_guardar = False
+                    id_pago_elegido = ""
+                    if nuevo_est == "APROBADO" and est_pag_act != "PAGADO" and not df_saldos_cubren.empty:
+                        cruzar_al_guardar = st.checkbox(
+                            "Cruzar automáticamente con anticipo / saldo a favor al guardar",
+                            value=True,
+                            key=f"aud_cruzar_{id_sel_aud}"
+                        )
+                        if cruzar_al_guardar:
+                            opts_pago = ["AUTO"] + [str(x).strip() for x in df_saldos_cubren["ID_PAGO"].tolist()]
+                            mapa_pago = {"AUTO": "Automático (primer saldo disponible)"}
+                            for _, s_row in df_saldos_cubren.iterrows():
+                                pid = str(s_row["ID_PAGO"]).strip()
+                                mapa_pago[pid] = f"{pid} | {s_row.get('FECHA_CONSIGNACION', '')} | Disp: ${int(s_row['SALDO_DISPONIBLE']):,.0f} | {s_row.get('OBSERVACIONES', '')}"
+                            sel_p_aud = st.selectbox(
+                                "Consignación / saldo a aplicar:",
+                                options=opts_pago,
+                                format_func=lambda x: mapa_pago[x],
+                                key=f"aud_sel_pago_{id_sel_aud}"
+                            )
+                            id_pago_elegido = "" if sel_p_aud == "AUTO" else sel_p_aud
+
+                    txt_boton = "✅ Guardar Auditoría y Cruzar" if cruzar_al_guardar else "💾 Guardar Auditoría"
+                    if st.button(txt_boton, type="primary", use_container_width=True, key=f"btn_guardar_aud_{id_sel_aud}"):
+                        if nota_req and not nota_aud:
+                            st.error("Escribe una nota breve explicando por qué se aprueba o rechaza este recibo de revisión manual.")
+                        else:
+                            with st.spinner("Actualizando auditoría y ejecutando cruce..."):
+                                res_act = actualizar_estado_recibo(
+                                    id_sel_aud,
+                                    nuevo_est,
+                                    nota=nota_aud,
+                                    usuario=user["NOMBRE_COMPLETO"],
+                                    placa_recibo=placa_a_guardar
+                                )
+                                if not res_act.get("ok"):
+                                    st.error(f"No se pudo actualizar el estado: {res_act.get('error', 'Error desconocido')}")
+                                else:
+                                    det_log = f"ID {id_sel_aud} cambiado a {nuevo_est}"
+                                    if placa_a_guardar:
+                                        det_log += f" | Placa OCR: {placa_rec_aud}->{placa_a_guardar}"
+                                    if nota_aud:
+                                        det_log += f" | Nota: {nota_aud}"
+                                    registrar_log(user["USUARIO"], user["ROL"], "CAMBIO_ESTADO", det_log, async_bg=True)
+
+                                    aviso_extra = ""
+                                    tipo_final = "success"
+                                    if (nota_aud or placa_a_guardar) and ("nota_guardada" not in res_act):
+                                        tipo_final = "warning"
+                                        aviso_extra += " ⚠️ El estado sí cambió, pero tu `Código.gs` aún no tiene el bloque actualizado para guardar la nota/corrección de placa en `OBSERVACIONES`."
+
+                                    if cruzar_al_guardar:
+                                        res_cr = conciliar_anticipos_backend(
+                                            user["USUARIO"],
+                                            user["ROL"],
+                                            placa=placa_asig_aud,
+                                            id_registro=id_sel_aud,
+                                            id_pago=id_pago_elegido,
+                                            async_bg=False
+                                        )
+                                        if res_cr.get("ok") and res_cr.get("cruzados", 0) > 0:
+                                            aviso_extra += " | 💳 " + " ; ".join(res_cr.get("detalle", []))
+                                        else:
+                                            tipo_final = "warning"
+                                            aviso_extra += " | ⚠️ No se completó el cruce automático. Si el anticipo es un 'Saldo a favor' parcial, actualiza el bloque `conciliar_anticipos` en `Código.gs`."
+
+                                    st.session_state.msg_auditoria = (
+                                        tipo_final,
+                                        f"✅ Registro **{id_sel_aud}** actualizado a **{nuevo_est}**." + aviso_extra
+                                    )
+                                    st.cache_data.clear()
+                                    st.rerun()
 
     # --------------------------------------------------------------------------
     # TAB 5: LIQUIDACIÓN Y MATRIZ DIARIA
