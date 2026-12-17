@@ -6,6 +6,7 @@ import math
 import struct
 import wave
 import base64
+import threading
 from urllib.parse import quote
 from datetime import datetime, date, timezone, timedelta
 import numpy as np
@@ -35,6 +36,13 @@ def ahora_colombia():
 
 def hoy_colombia():
     return ahora_colombia().date()
+
+# Sesión HTTP persistente para acelerar llamadas a Google Apps Script y Telegram
+@st.cache_resource
+def get_http_session():
+    return requests.Session()
+
+HTTP = get_http_session()
 
 st.markdown("""
     <style>
@@ -109,19 +117,28 @@ TELEGRAM_CHAT_ID = str(st.secrets.get("TELEGRAM_CHAT_ID", "")).strip()
 # ==============================================================================
 # NOTIFICACIONES: TELEGRAM (CELULAR) + SONIDO / TOAST / ESCRITORIO (PC)
 # ==============================================================================
-def enviar_alerta_telegram(mensaje_html):
+def _post_bg(url, json_payload, timeout=12):
+    try:
+        HTTP.post(url, json=json_payload, timeout=timeout)
+    except Exception:
+        pass
+
+def enviar_alerta_telegram(mensaje_html, async_bg=False):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return False
-    try:
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-        payload = {
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": mensaje_html,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True
-        }
-        requests.post(url, json=payload, timeout=10)
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": mensaje_html,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True
+    }
+    if async_bg:
+        threading.Thread(target=_post_bg, args=(url, payload, 12), daemon=True).start()
         return True
+    try:
+        r = HTTP.post(url, json=payload, timeout=10)
+        return r.ok
     except Exception:
         return False
 
@@ -215,12 +232,12 @@ def disparar_alerta_escritorio_js(eventos_lista, nonce_id):
 # ==============================================================================
 # CONEXIÓN CON GOOGLE APPS SCRIPT (SHEETS + DRIVE PRIVADO + BUZÓN)
 # ==============================================================================
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=90, show_spinner=False)
 def cargar_hoja(nombre_hoja):
     return cargar_hoja_sin_cache(nombre_hoja)
 
 def cargar_hoja_sin_cache(nombre_hoja):
-    resp = requests.get(APPS_SCRIPT_URL, params={"hoja": nombre_hoja}, timeout=30)
+    resp = HTTP.get(APPS_SCRIPT_URL, params={"hoja": nombre_hoja}, timeout=30)
     resp.raise_for_status()
     data_json = resp.json()
     if not data_json.get("ok"):
@@ -231,16 +248,16 @@ def cargar_hoja_sin_cache(nombre_hoja):
         return pd.DataFrame(columns=filas[0] if filas else [])
     return pd.DataFrame(filas[1:], columns=filas[0])
 
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_data(ttl=45, show_spinner=False)
 def listar_buzon_drive():
-    resp = requests.get(APPS_SCRIPT_URL, params={"accion": "listar_buzon"}, timeout=30)
+    resp = HTTP.get(APPS_SCRIPT_URL, params={"accion": "listar_buzon"}, timeout=30)
     resp.raise_for_status()
     data_json = resp.json()
     return data_json.get("archivos", []) if data_json.get("ok") else []
 
 @st.cache_data(ttl=300, show_spinner=False)
 def obtener_archivo_privado(file_id):
-    resp = requests.get(APPS_SCRIPT_URL, params={"accion": "ver_archivo", "id": str(file_id)}, timeout=45)
+    resp = HTTP.get(APPS_SCRIPT_URL, params={"accion": "ver_archivo", "id": str(file_id)}, timeout=45)
     resp.raise_for_status()
     return resp.json()
 
@@ -252,7 +269,7 @@ def subir_soporte_drive(file_bytes, filename, tipo="recibo", mime_type="image/jp
         "mime_type": mime_type,
         "archivo_base64": base64.b64encode(file_bytes).decode("utf-8")
     }
-    resp = requests.post(APPS_SCRIPT_URL, json=payload, timeout=45)
+    resp = HTTP.post(APPS_SCRIPT_URL, json=payload, timeout=45)
     resp.raise_for_status()
     res = resp.json()
     if not res.get("ok"):
@@ -265,7 +282,7 @@ def mover_archivo_de_buzon(file_id, nuevo_nombre):
         "file_id": str(file_id),
         "nuevo_nombre": nuevo_nombre
     }
-    resp = requests.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    resp = HTTP.post(APPS_SCRIPT_URL, json=payload, timeout=30)
     resp.raise_for_status()
     res = resp.json()
     if not res.get("ok"):
@@ -274,7 +291,7 @@ def mover_archivo_de_buzon(file_id, nuevo_nombre):
 
 def agregar_fila_sheet(hoja, fila):
     payload = {"accion": "agregar_fila", "hoja": hoja, "fila": fila}
-    resp = requests.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    resp = HTTP.post(APPS_SCRIPT_URL, json=payload, timeout=30)
     resp.raise_for_status()
     res = resp.json()
     if not res.get("ok"):
@@ -286,7 +303,7 @@ def actualizar_estado_recibo(id_registro, nuevo_estado):
         "id_registro": str(id_registro),
         "nuevo_estado": nuevo_estado
     }
-    resp = requests.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    resp = HTTP.post(APPS_SCRIPT_URL, json=payload, timeout=30)
     resp.raise_for_status()
     return resp.json().get("ok", False)
 
@@ -296,32 +313,38 @@ def marcar_recibo_pagado(id_registro, id_pago_archivo):
         "id_registro": str(id_registro),
         "id_pago_archivo": str(id_pago_archivo)
     }
-    resp = requests.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    resp = HTTP.post(APPS_SCRIPT_URL, json=payload, timeout=30)
     resp.raise_for_status()
     return resp.json().get("ok", False)
 
-def conciliar_anticipos_backend(usuario, rol, placa=""):
+def conciliar_anticipos_backend(usuario, rol, placa="", async_bg=False):
     payload = {
         "accion": "conciliar_anticipos",
         "usuario": str(usuario),
         "rol": str(rol),
         "placa": str(placa).upper().strip()
     }
-    resp = requests.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    if async_bg:
+        threading.Thread(target=_post_bg, args=(APPS_SCRIPT_URL, payload, 25), daemon=True).start()
+        return {"ok": True}
+    resp = HTTP.post(APPS_SCRIPT_URL, json=payload, timeout=30)
     resp.raise_for_status()
     return resp.json()
 
-def registrar_log(usuario, rol, evento, detalle):
+def registrar_log(usuario, rol, evento, detalle, async_bg=True):
+    payload = {
+        "accion": "registrar_log",
+        "fecha_hora": ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
+        "usuario": str(usuario),
+        "rol": str(rol),
+        "evento": evento,
+        "detalle": detalle
+    }
+    if async_bg:
+        threading.Thread(target=_post_bg, args=(APPS_SCRIPT_URL, payload, 15), daemon=True).start()
+        return
     try:
-        payload = {
-            "accion": "registrar_log",
-            "fecha_hora": ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
-            "usuario": str(usuario),
-            "rol": str(rol),
-            "evento": evento,
-            "detalle": detalle
-        }
-        requests.post(APPS_SCRIPT_URL, json=payload, timeout=15)
+        HTTP.post(APPS_SCRIPT_URL, json=payload, timeout=15)
     except Exception:
         pass
 
@@ -526,7 +549,7 @@ def mostrar_soporte_privado(file_id, titulo="Soporte"):
         st.download_button("⬇️ Descargar Imagen", raw_bytes, file_name=nombre, mime=mime)
 
 # ==============================================================================
-# MOTORES OCR GRATUITOS: RECIBOS PARQUEADERO + COMPROBANTES TRANSFERENCIA
+# MOTORES OCR GRATUITOS (CON CACHÉ PARA EVITAR REPROCESAR LA MISMA FOTO)
 # ==============================================================================
 MESES_ES = {
     "ENERO": "01", "FEBRERO": "02", "MARZO": "03", "ABRIL": "04",
@@ -555,6 +578,7 @@ def extraer_placa_de_texto(texto):
         return re.sub(r"\s+", "", m_gen.group(1))
     return ""
 
+@st.cache_data(ttl=600, show_spinner=False)
 def analizar_recibo(image_bytes):
     pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     img_bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
@@ -629,6 +653,7 @@ def analizar_recibo(image_bytes):
 
     return resultado
 
+@st.cache_data(ttl=600, show_spinner=False)
 def analizar_comprobante_transferencia(image_bytes):
     pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     gray = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2GRAY)
@@ -750,24 +775,209 @@ def calcular_liquidacion_dinamica(quincena_sel, mensajeros, df_rec, df_con, df_s
     return pd.DataFrame(filas)
 
 # ==============================================================================
+# DIÁLOGOS DE CONFIRMACIÓN Y CANDADO ANTI-DOBLE CLIC
+# ==============================================================================
+@st.dialog("Confirmar Registro de Recibo")
+def dialogo_confirmar_recibo(info, img_bytes, user):
+    st.write("Verifica que los datos estén correctos antes de enviar:")
+    st.markdown(
+        f"- **Fecha:** {info['fecha_recibo'].strftime('%Y-%m-%d')}\n"
+        f"- **Factura / Recibo:** `{info['fac_limpia']}`\n"
+        f"- **Placa asignada:** `{info['placa_asig']}` | **Placa leída:** `{info['placa_leida']}`\n"
+        f"- **Valor:** **${info['valor']:,.0f}**\n"
+        f"- **Estado auditoría:** `{info['estado_aud']}`"
+    )
+    c1, c2 = st.columns(2)
+    if c2.button("❌ Cancelar", use_container_width=True, disabled=st.session_state.procesando_recibo):
+        st.rerun()
+
+    if c1.button(
+        "✅ Sí, Enviar Recibo",
+        type="primary",
+        use_container_width=True,
+        disabled=st.session_state.procesando_recibo
+    ):
+        st.session_state.procesando_recibo = True
+        try:
+            with st.spinner("Validando duplicados y guardando..."):
+                df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS")
+                cufe_limpio = info["cufe_limpio"]
+                fac_limpia = info["fac_limpia"]
+
+                dup_cufe = (
+                    (cufe_limpio != "") and
+                    (not df_rec.empty) and
+                    ("CUFE" in df_rec.columns) and
+                    (cufe_limpio in df_rec["CUFE"].astype(str).str.strip().values)
+                )
+                dup_fac = (
+                    (not df_rec.empty) and
+                    ("N_FACTURA" in df_rec.columns) and
+                    (fac_limpia in df_rec["N_FACTURA"].astype(str).str.strip().str.upper().values)
+                )
+
+                if dup_cufe or dup_fac:
+                    registrar_log(user["USUARIO"], user["ROL"], "INTENTO_DUPLICADO", f"Factura duplicada bloqueada: {fac_limpia}")
+                    st.error(f"DUPLICADO DETECTADO: La factura {fac_limpia} ya fue registrada anteriormente.")
+                    st.session_state.procesando_recibo = False
+                    return
+
+                id_reg = str(uuid.uuid4())[:8].upper()
+                nombre_archivo = f"{info['fecha_recibo'].strftime('%Y%m%d')}_{info['placa_asig']}_{fac_limpia}_{info['valor']}.jpg"
+                id_archivo_drive = subir_soporte_drive(img_bytes, nombre_archivo, tipo="recibo", mime_type="image/jpeg")
+
+                nueva_fila = [
+                    id_reg,
+                    ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
+                    info["fecha_recibo"].strftime("%Y-%m-%d"),
+                    obtener_quincena(info["fecha_recibo"]),
+                    user["USUARIO"],
+                    user["NOMBRE_COMPLETO"],
+                    info["placa_asig"],
+                    info["placa_leida"],
+                    fac_limpia,
+                    int(info["valor"]),
+                    cufe_limpio,
+                    id_archivo_drive,
+                    info["estado_aud"],
+                    info["obs"],
+                    "PENDIENTE",
+                    ""
+                ]
+                agregar_fila_sheet("REGISTRO_RECIBOS", nueva_fila)
+
+                # Tareas secundarias en paralelo (no hacen esperar al mensajero)
+                registrar_log(user["USUARIO"], user["ROL"], "CARGA_RECIBO", f"ID {id_reg} | Factura {fac_limpia} | Placa {info['placa_leida']} | ${info['valor']:,}", async_bg=True)
+                icono_est = "✅" if info["estado_aud"] == "APROBADO" else "⚠️"
+                msg_tg = (
+                    f"<b>📥 Nuevo Recibo de Parqueadero</b>\n\n"
+                    f"👤 <b>Mensajero:</b> {user['NOMBRE_COMPLETO']}\n"
+                    f"🏍️ <b>Placa:</b> {info['placa_asig']} (Leída: {info['placa_leida']})\n"
+                    f"🧾 <b>Factura:</b> {fac_limpia}\n"
+                    f"💰 <b>Valor:</b> ${info['valor']:,.0f}\n"
+                    f"{icono_est} <b>Auditoría:</b> {info['estado_aud']}\n\n"
+                    f"🔗 <a href='https://registropagoparqueaderosergem-7ekcgiqo94da3vmybqgmjp.streamlit.app/'>Abrir Panel SERGEM</a>"
+                )
+                enviar_alerta_telegram(msg_tg, async_bg=True)
+
+                if info["estado_aud"] == "APROBADO":
+                    conciliar_anticipos_backend(user["USUARIO"], user["ROL"], info["placa_asig"], async_bg=True)
+
+                st.cache_data.clear()
+                st.session_state.msg_exito_recibo = (
+                    f"✅ Recibo registrado con éxito (ID: {id_reg} | Factura: {fac_limpia} | Valor: ${info['valor']:,.0f}). "
+                    "El formulario ha sido limpiado para un nuevo registro."
+                )
+                st.session_state.upload_key += 1
+        except Exception as e:
+            st.error(f"Error guardando recibo: {e}")
+            st.session_state.procesando_recibo = False
+            return
+
+        st.session_state.procesando_recibo = False
+        st.rerun()
+
+
+@st.dialog("Confirmar Pago y Archivo de Soporte")
+def dialogo_confirmar_pago(info, img_bytes, user):
+    st.write("Verifica los datos del pago antes de guardar:")
+    st.markdown(
+        f"- **Mensajero:** {info['sel_mens_b']} (`{info['placa_m']}`)\n"
+        f"- **Valor Transferido:** **${info['val_tr']:,.0f}**\n"
+        f"- **Fecha:** {info['f_tr'].strftime('%Y-%m-%d')}\n"
+        f"- **Referencia:** `{info['ref_tr'] or 'N/A'}`\n"
+        f"- **Vinculado a:** `{info['id_reg_rel_str']}`"
+    )
+    c1, c2 = st.columns(2)
+    if c2.button("❌ Cancelar", use_container_width=True, disabled=st.session_state.procesando_pago):
+        st.rerun()
+
+    if c1.button(
+        "✅ Sí, Confirmar Pago",
+        type="primary",
+        use_container_width=True,
+        disabled=st.session_state.procesando_pago
+    ):
+        st.session_state.procesando_pago = True
+        try:
+            with st.spinner("Validando referencia y archivando soporte..."):
+                df_con_fresh = cargar_hoja_sin_cache("CONSIGNACIONES")
+                ref_tr = info["ref_tr"]
+                dup_ref = False
+                if ref_tr and not df_con_fresh.empty and "OBSERVACIONES" in df_con_fresh.columns:
+                    dup_ref = df_con_fresh["OBSERVACIONES"].astype(str).str.contains(re.escape(ref_tr), case=False, na=False).any()
+
+                if dup_ref:
+                    registrar_log(user["USUARIO"], user["ROL"], "INTENTO_PAGO_DUPLICADO", f"Referencia bancaria duplicada bloqueada: {ref_tr}", async_bg=True)
+                    st.error(f"🚫 COMPROBANTE DUPLICADO: La referencia bancaria **{ref_tr}** ya fue registrada anteriormente.")
+                    st.session_state.procesando_pago = False
+                    return
+
+                id_pago = str(uuid.uuid4())[:8].upper()
+                ext = info["nombre_orig"].split(".")[-1].lower() if "." in info["nombre_orig"] else "jpg"
+                nuevo_nom = f"PAGO_{info['f_tr'].strftime('%Y%m%d')}_{info['placa_m']}_{info['val_tr']}_{id_pago}.{ext}"
+
+                if info["file_id_buzon"]:
+                    id_archivado = mover_archivo_de_buzon(info["file_id_buzon"], nuevo_nom)
+                else:
+                    mime = "application/pdf" if ext == "pdf" else f"image/{'jpeg' if ext in ['jpg', 'jpeg'] else ext}"
+                    id_archivado = subir_soporte_drive(img_bytes, nuevo_nom, tipo="transferencia", mime_type=mime)
+
+                obs_final = info["obs_tr"] if (not ref_tr or ref_tr in info["obs_tr"]) else f"{info['obs_tr']} | Ref: {ref_tr}"
+                agregar_fila_sheet("CONSIGNACIONES", [
+                    id_pago,
+                    info["f_tr"].strftime("%Y-%m-%d"),
+                    obtener_quincena(info["f_tr"]),
+                    info["sel_mens_b"],
+                    info["placa_m"],
+                    int(info["val_tr"]),
+                    id_archivado,
+                    obs_final,
+                    info["id_reg_rel_str"]
+                ])
+
+                for rid in info["ids_rel"]:
+                    marcar_recibo_pagado(rid, id_archivado)
+
+                origen_log = "PAGO_BUZON" if info["file_id_buzon"] else "PAGO_MANUAL"
+                registrar_log(user["USUARIO"], user["ROL"], origen_log, f"Pago {id_pago} | {info['sel_mens_b']} | ${info['val_tr']:,} | Ref: {ref_tr} | Vinculado: {info['id_reg_rel_str']}", async_bg=True)
+
+                msg_wa = (
+                    f"Hola {info['sel_mens_b']}, desde SERGEM te confirmamos la transferencia por valor de "
+                    f"${info['val_tr']:,.0f} (Comprobante: {ref_tr or id_pago}) correspondiente {info['detalle_wa']}.\n\n"
+                    f"Ya puedes consultar y descargar tu comprobante ingresando a tu cuenta en la app de Parqueaderos SERGEM."
+                )
+                st.session_state.ultimo_whatsapp = {
+                    "nombre": info["sel_mens_b"],
+                    "url": generar_link_whatsapp(info["cel_m"], msg_wa)
+                }
+                st.session_state.pago_key += 1
+                st.cache_data.clear()
+        except Exception as e:
+            st.error(f"Error guardando pago: {e}")
+            st.session_state.procesando_pago = False
+            return
+
+        st.session_state.procesando_pago = False
+        st.rerun()
+
+# ==============================================================================
 # ESTADOS DE SESIÓN
 # ==============================================================================
-if "user" not in st.session_state:
-    st.session_state.user = None
-if "upload_key" not in st.session_state:
-    st.session_state.upload_key = 0
-if "pago_key" not in st.session_state:
-    st.session_state.pago_key = 0
-if "msg_exito_recibo" not in st.session_state:
-    st.session_state.msg_exito_recibo = None
-if "ultimo_whatsapp" not in st.session_state:
-    st.session_state.ultimo_whatsapp = None
-if "ultimo_recibo_visto" not in st.session_state:
-    st.session_state.ultimo_recibo_visto = None
-if "alerta_escritorio_pendiente" not in st.session_state:
-    st.session_state.alerta_escritorio_pendiente = None
-if "alerta_nonce" not in st.session_state:
-    st.session_state.alerta_nonce = 0
+for key_def, val_def in [
+    ("user", None),
+    ("upload_key", 0),
+    ("pago_key", 0),
+    ("msg_exito_recibo", None),
+    ("ultimo_whatsapp", None),
+    ("ultimo_recibo_visto", None),
+    ("alerta_escritorio_pendiente", None),
+    ("alerta_nonce", 0),
+    ("procesando_recibo", False),
+    ("procesando_pago", False),
+]:
+    if key_def not in st.session_state:
+        st.session_state[key_def] = val_def
 
 # ==============================================================================
 # SISTEMA DE LOGIN
@@ -792,7 +1002,6 @@ def mostrar_login():
 
                 if submit:
                     with st.spinner("Validando credenciales..."):
-                        st.cache_data.clear()
                         try:
                             df_users = cargar_hoja("USUARIOS")
                         except Exception as e:
@@ -809,7 +1018,7 @@ def mostrar_login():
                         if not match.empty:
                             u_dict = match.iloc[0].to_dict()
                             st.session_state.user = u_dict
-                            registrar_log(u_dict["USUARIO"], u_dict["ROL"], "INICIO_SESION", f"Ingreso exitoso: {u_dict['NOMBRE_COMPLETO']}")
+                            registrar_log(u_dict["USUARIO"], u_dict["ROL"], "INICIO_SESION", f"Ingreso exitoso: {u_dict['NOMBRE_COMPLETO']}", async_bg=True)
                             st.rerun()
                         else:
                             st.error("Usuario o contraseña incorrectos, o cuenta inactiva.")
@@ -1102,82 +1311,26 @@ def vista_mensajero(user):
                             if valor <= 0 or not n_fac or not placa_leida:
                                 st.error("Verifica que el valor sea mayor a 0 y que el número de factura y la placa no estén vacíos.")
                             else:
-                                with st.spinner("Validando duplicados en tiempo real y guardando..."):
-                                    df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS")
-                                    cufe_limpio = str(datos["cufe"]).strip()
-                                    fac_limpia = str(n_fac).strip().upper()
-
-                                    dup_cufe = (
-                                        (cufe_limpio != "") and
-                                        (not df_rec.empty) and
-                                        ("CUFE" in df_rec.columns) and
-                                        (cufe_limpio in df_rec["CUFE"].astype(str).str.strip().values)
-                                    )
-                                    dup_fac = (
-                                        (not df_rec.empty) and
-                                        ("N_FACTURA" in df_rec.columns) and
-                                        (fac_limpia in df_rec["N_FACTURA"].astype(str).str.strip().str.upper().values)
-                                    )
-
-                                    if dup_cufe or dup_fac:
-                                        registrar_log(user["USUARIO"], user["ROL"], "INTENTO_DUPLICADO", f"Factura duplicada bloqueada: {fac_limpia}")
-                                        st.error(f"DUPLICADO DETECTADO: La factura {fac_limpia} ya fue registrada anteriormente.")
-                                    else:
-                                        id_reg = str(uuid.uuid4())[:8].upper()
-                                        nombre_archivo = f"{f_recibo.strftime('%Y%m%d')}_{placa_asig}_{fac_limpia}_{valor}.jpg"
-                                        id_archivo_drive = subir_soporte_drive(img_bytes, nombre_archivo, tipo="recibo", mime_type="image/jpeg")
-
-                                        estado_aud = "APROBADO" if placa_leida == placa_asig else "REVISION MANUAL"
-                                        if estado_aud == "REVISION MANUAL":
-                                            obs = f"Placa recibo ({placa_leida}) distinta a asignada ({placa_asig}). " + obs
-
-                                        nueva_fila = [
-                                            id_reg,
-                                            ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
-                                            f_recibo.strftime("%Y-%m-%d"),
-                                            obtener_quincena(f_recibo),
-                                            user["USUARIO"],
-                                            user["NOMBRE_COMPLETO"],
-                                            placa_asig,
-                                            placa_leida,
-                                            fac_limpia,
-                                            int(valor),
-                                            cufe_limpio,
-                                            id_archivo_drive,
-                                            estado_aud,
-                                            obs,
-                                            "PENDIENTE",
-                                            ""
-                                        ]
-                                        agregar_fila_sheet("REGISTRO_RECIBOS", nueva_fila)
-                                        registrar_log(user["USUARIO"], user["ROL"], "CARGA_RECIBO", f"ID {id_reg} | Factura {fac_limpia} | Placa {placa_leida} | ${valor:,}")
-
-                                        icono_est = "✅" if estado_aud == "APROBADO" else "⚠️"
-                                        msg_tg = (
-                                            f"<b>📥 Nuevo Recibo de Parqueadero</b>\n\n"
-                                            f"👤 <b>Mensajero:</b> {user['NOMBRE_COMPLETO']}\n"
-                                            f"🏍️ <b>Placa:</b> {placa_asig} (Leída: {placa_leida})\n"
-                                            f"🧾 <b>Factura:</b> {fac_limpia}\n"
-                                            f"💰 <b>Valor:</b> ${valor:,.0f}\n"
-                                            f"{icono_est} <b>Auditoría:</b> {estado_aud}\n\n"
-                                            f"🔗 <a href='https://registropagoparqueaderosergem-7ekcgiqo94da3vmybqgmjp.streamlit.app/'>Abrir Panel SERGEM</a>"
-                                        )
-                                        enviar_alerta_telegram(msg_tg)
-
-                                        if estado_aud == "APROBADO":
-                                            try:
-                                                conciliar_anticipos_backend(user["USUARIO"], user["ROL"], placa_asig)
-                                            except Exception:
-                                                pass
-
-                                        st.cache_data.clear()
-
-                                        st.session_state.msg_exito_recibo = (
-                                            f"✅ Recibo registrado con éxito (ID: {id_reg} | Factura: {fac_limpia} | Valor: ${valor:,.0f}). "
-                                            "El formulario ha sido limpiado para un nuevo registro."
-                                        )
-                                        st.session_state.upload_key += 1
-                                        st.rerun()
+                                fac_limpia = str(n_fac).strip().upper()
+                                estado_aud = "APROBADO" if placa_leida == placa_asig else "REVISION MANUAL"
+                                obs_final = (
+                                    f"Placa recibo ({placa_leida}) distinta a asignada ({placa_asig}). " + obs
+                                    if estado_aud == "REVISION MANUAL" else obs
+                                )
+                                dialogo_confirmar_recibo(
+                                    {
+                                        "fecha_recibo": f_recibo,
+                                        "fac_limpia": fac_limpia,
+                                        "placa_asig": placa_asig,
+                                        "placa_leida": placa_leida,
+                                        "valor": int(valor),
+                                        "cufe_limpio": str(datos["cufe"]).strip(),
+                                        "estado_aud": estado_aud,
+                                        "obs": obs_final
+                                    },
+                                    img_bytes,
+                                    user
+                                )
 
     with tab2:
         df_rec = cargar_hoja("REGISTRO_RECIBOS")
@@ -1244,7 +1397,7 @@ def vista_mensajero(user):
 # ==============================================================================
 # FRAGMENTO DE MONITOREO AUTOMÁTICO (PROTEGIDO CONTRA CORTES TEMPORALES)
 # ==============================================================================
-@st.fragment(run_every="60s")
+@st.fragment(run_every="90s")
 def barra_metricas_en_vivo(es_admin_alerta=False):
     try:
         df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS")
@@ -1409,7 +1562,7 @@ def vista_admin(user):
         render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log)
 
     # --------------------------------------------------------------------------
-    # TAB 2: PROCESAR PAGOS
+    # TAB 2: PROCESAR PAGOS (CON CONFIRMACIÓN Y ANTI-DOBLE CLIC)
     # --------------------------------------------------------------------------
     with t_pagos:
         if st.button("🔄 Cruzar Anticipos Pendientes Ahora", use_container_width=True):
@@ -1566,66 +1719,32 @@ def vista_admin(user):
                     if val_tr <= 0:
                         st.error("El valor transferido debe ser mayor a 0.")
                     else:
-                        df_con_fresh = cargar_hoja_sin_cache("CONSIGNACIONES")
-                        dup_ref = False
-                        if ref_tr and not df_con_fresh.empty and "OBSERVACIONES" in df_con_fresh.columns:
-                            dup_ref = df_con_fresh["OBSERVACIONES"].astype(str).str.contains(re.escape(ref_tr), case=False, na=False).any()
-
-                        if dup_ref:
-                            registrar_log(user["USUARIO"], user["ROL"], "INTENTO_PAGO_DUPLICADO", f"Referencia bancaria duplicada bloqueada: {ref_tr}")
-                            st.error(f"🚫 COMPROBANTE DUPLICADO: La referencia bancaria **{ref_tr}** ya fue registrada anteriormente en CONSIGNACIONES.")
+                        ids_rel = [lbl.split(" | ")[0] for lbl in sel_vincs]
+                        id_reg_rel_str = ", ".join(ids_rel) if ids_rel else "ANTICIPO_GENERAL"
+                        if sel_vincs:
+                            facs = ", ".join(str(mapa_rec[lbl]["N_FACTURA"]) for lbl in sel_vincs)
+                            detalle_wa = f"a los recibos ({facs})" if len(sel_vincs) > 1 else f"al recibo {facs}"
                         else:
-                            with st.spinner("Archivando soporte en carpeta privada y actualizando Sheets..."):
-                                id_pago = str(uuid.uuid4())[:8].upper()
-                                ids_rel = [lbl.split(" | ")[0] for lbl in sel_vincs]
-                                id_reg_rel_str = ", ".join(ids_rel) if ids_rel else "ANTICIPO_GENERAL"
+                            detalle_wa = "a anticipo de parqueaderos"
 
-                                ext = nombre_orig.split(".")[-1].lower() if "." in nombre_orig else "jpg"
-                                nuevo_nom = f"PAGO_{f_tr.strftime('%Y%m%d')}_{placa_m}_{val_tr}_{id_pago}.{ext}"
-
-                                if file_id_buzon:
-                                    id_archivado = mover_archivo_de_buzon(file_id_buzon, nuevo_nom)
-                                else:
-                                    mime = "application/pdf" if ext == "pdf" else f"image/{'jpeg' if ext in ['jpg', 'jpeg'] else ext}"
-                                    id_archivado = subir_soporte_drive(img_bytes, nuevo_nom, tipo="transferencia", mime_type=mime)
-
-                                obs_final = obs_tr if (not ref_tr or ref_tr in obs_tr) else f"{obs_tr} | Ref: {ref_tr}"
-                                agregar_fila_sheet("CONSIGNACIONES", [
-                                    id_pago,
-                                    f_tr.strftime("%Y-%m-%d"),
-                                    obtener_quincena(f_tr),
-                                    sel_mens_b,
-                                    placa_m,
-                                    int(val_tr),
-                                    id_archivado,
-                                    obs_final,
-                                    id_reg_rel_str
-                                ])
-
-                                for rid in ids_rel:
-                                    marcar_recibo_pagado(rid, id_archivado)
-
-                                origen_log = "PAGO_BUZON" if file_id_buzon else "PAGO_MANUAL"
-                                registrar_log(user["USUARIO"], user["ROL"], origen_log, f"Pago {id_pago} | {sel_mens_b} | ${val_tr:,} | Ref: {ref_tr} | Vinculado: {id_reg_rel_str}")
-
-                                if sel_vincs:
-                                    facs = ", ".join(str(mapa_rec[lbl]["N_FACTURA"]) for lbl in sel_vincs)
-                                    detalle_wa = f"a los recibos ({facs})" if len(sel_vincs) > 1 else f"al recibo {facs}"
-                                else:
-                                    detalle_wa = "a anticipo de parqueaderos"
-
-                                msg_wa = (
-                                    f"Hola {sel_mens_b}, desde SERGEM te confirmamos la transferencia por valor de "
-                                    f"${val_tr:,.0f} (Comprobante: {ref_tr or id_pago}) correspondiente {detalle_wa}.\n\n"
-                                    f"Ya puedes consultar y descargar tu comprobante ingresando a tu cuenta en la app de Parqueaderos SERGEM."
-                                )
-                                st.session_state.ultimo_whatsapp = {
-                                    "nombre": sel_mens_b,
-                                    "url": generar_link_whatsapp(cel_m, msg_wa)
-                                }
-                                st.session_state.pago_key += 1
-                                st.cache_data.clear()
-                                st.rerun()
+                        dialogo_confirmar_pago(
+                            {
+                                "sel_mens_b": sel_mens_b,
+                                "placa_m": placa_m,
+                                "cel_m": cel_m,
+                                "val_tr": int(val_tr),
+                                "f_tr": f_tr,
+                                "ref_tr": ref_tr,
+                                "obs_tr": obs_tr,
+                                "ids_rel": ids_rel,
+                                "id_reg_rel_str": id_reg_rel_str,
+                                "detalle_wa": detalle_wa,
+                                "nombre_orig": nombre_orig,
+                                "file_id_buzon": file_id_buzon,
+                            },
+                            img_bytes,
+                            user
+                        )
 
     # --------------------------------------------------------------------------
     # TAB 3: RECIBOS EN LA NUBE
@@ -1670,12 +1789,9 @@ def vista_admin(user):
                 nuevo_est = st.selectbox("Nuevo Estado", ["APROBADO", "RECHAZADO", "REVISION MANUAL"])
                 if st.button("Actualizar Estado", type="primary", use_container_width=True):
                     if actualizar_estado_recibo(id_aud, nuevo_est):
-                        registrar_log(user["USUARIO"], user["ROL"], "CAMBIO_ESTADO", f"ID {id_aud} cambiado a {nuevo_est}")
+                        registrar_log(user["USUARIO"], user["ROL"], "CAMBIO_ESTADO", f"ID {id_aud} cambiado a {nuevo_est}", async_bg=True)
                         if nuevo_est == "APROBADO":
-                            try:
-                                conciliar_anticipos_backend(user["USUARIO"], user["ROL"])
-                            except Exception:
-                                pass
+                            conciliar_anticipos_backend(user["USUARIO"], user["ROL"], async_bg=True)
                         st.cache_data.clear()
                         st.success(f"Registro {id_aud} actualizado a {nuevo_est}.")
                         st.rerun()
@@ -1708,7 +1824,7 @@ else:
         st.write(f"👤 **{st.session_state.user['NOMBRE_COMPLETO']}**")
         st.write(f"🏷️ Perfil: `{st.session_state.user['ROL']}`")
         if st.button("Cerrar Sesión", use_container_width=True):
-            registrar_log(st.session_state.user["USUARIO"], st.session_state.user["ROL"], "CIERRE_SESION", "Salida del sistema")
+            registrar_log(st.session_state.user["USUARIO"], st.session_state.user["ROL"], "CIERRE_SESION", "Salida del sistema", async_bg=True)
             st.session_state.user = None
             st.session_state.ultimo_whatsapp = None
             st.rerun()
