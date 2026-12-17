@@ -230,8 +230,30 @@ def disparar_alerta_escritorio_js(eventos_lista, nonce_id):
     components.html(html_alert, height=0, width=0)
 
 # ==============================================================================
-# CONEXIÓN CON GOOGLE APPS SCRIPT (SHEETS + DRIVE PRIVADO + BUZÓN)
+# CONEXIÓN CON GOOGLE APPS SCRIPT (CARGAR_TODO EN 1 SOLA LLAMADA HTTP)
 # ==============================================================================
+def _lista_a_df(filas):
+    if not filas or len(filas) <= 1:
+        return pd.DataFrame(columns=filas[0] if filas else [])
+    return pd.DataFrame(filas[1:], columns=filas[0])
+
+@st.cache_data(ttl=90, show_spinner=False)
+def cargar_todo():
+    """Carga las 5 hojas principales en 1 sola petición HTTP."""
+    resp = HTTP.get(APPS_SCRIPT_URL, params={"accion": "cargar_todo"}, timeout=30)
+    resp.raise_for_status()
+    data_json = resp.json()
+    if not data_json.get("ok"):
+        raise RuntimeError(data_json.get("error", "Error en cargar_todo"))
+    paquete = data_json.get("data", {})
+    return {
+        "USUARIOS": _lista_a_df(paquete.get("USUARIOS", [])),
+        "REGISTRO_RECIBOS": _lista_a_df(paquete.get("REGISTRO_RECIBOS", [])),
+        "CONSIGNACIONES": _lista_a_df(paquete.get("CONSIGNACIONES", [])),
+        "SALDOS_ANTERIORES": _lista_a_df(paquete.get("SALDOS_ANTERIORES", [])),
+        "TRAZABILIDAD": _lista_a_df(paquete.get("TRAZABILIDAD", [])),
+    }
+
 @st.cache_data(ttl=90, show_spinner=False)
 def cargar_hoja(nombre_hoja):
     return cargar_hoja_sin_cache(nombre_hoja)
@@ -243,10 +265,7 @@ def cargar_hoja_sin_cache(nombre_hoja):
     if not data_json.get("ok"):
         st.error(f"Error leyendo {nombre_hoja}: {data_json.get('error')}")
         return pd.DataFrame()
-    filas = data_json.get("data", [])
-    if len(filas) <= 1:
-        return pd.DataFrame(columns=filas[0] if filas else [])
-    return pd.DataFrame(filas[1:], columns=filas[0])
+    return _lista_a_df(data_json.get("data", []))
 
 @st.cache_data(ttl=45, show_spinner=False)
 def listar_buzon_drive():
@@ -785,8 +804,12 @@ def dialogo_confirmar_recibo(info, img_bytes, user):
         f"- **Factura / Recibo:** `{info['fac_limpia']}`\n"
         f"- **Placa asignada:** `{info['placa_asig']}` | **Placa leída:** `{info['placa_leida']}`\n"
         f"- **Valor:** **${info['valor']:,.0f}**\n"
+        f"- **QR DIAN detectado:** `{'SÍ' if info['qr_detectado'] else 'NO'}`\n"
         f"- **Estado auditoría:** `{info['estado_aud']}`"
     )
+    if info["motivos_rev"]:
+        st.warning("⚠️ **Revisión manual requerida por:** " + ", ".join(info["motivos_rev"]))
+
     c1, c2 = st.columns(2)
     if c2.button("❌ Cancelar", use_container_width=True, disabled=st.session_state.procesando_recibo):
         st.rerun()
@@ -848,16 +871,29 @@ def dialogo_confirmar_recibo(info, img_bytes, user):
 
                 # Tareas secundarias en paralelo (no hacen esperar al mensajero)
                 registrar_log(user["USUARIO"], user["ROL"], "CARGA_RECIBO", f"ID {id_reg} | Factura {fac_limpia} | Placa {info['placa_leida']} | ${info['valor']:,}", async_bg=True)
-                icono_est = "✅" if info["estado_aud"] == "APROBADO" else "⚠️"
-                msg_tg = (
-                    f"<b>📥 Nuevo Recibo de Parqueadero</b>\n\n"
-                    f"👤 <b>Mensajero:</b> {user['NOMBRE_COMPLETO']}\n"
-                    f"🏍️ <b>Placa:</b> {info['placa_asig']} (Leída: {info['placa_leida']})\n"
-                    f"🧾 <b>Factura:</b> {fac_limpia}\n"
-                    f"💰 <b>Valor:</b> ${info['valor']:,.0f}\n"
-                    f"{icono_est} <b>Auditoría:</b> {info['estado_aud']}\n\n"
-                    f"🔗 <a href='https://registropagoparqueaderosergem-7ekcgiqo94da3vmybqgmjp.streamlit.app/'>Abrir Panel SERGEM</a>"
-                )
+
+                if info["estado_aud"] == "REVISION MANUAL":
+                    motivos_txt = " • ".join(info["motivos_rev"]) if info["motivos_rev"] else "Validación requerida"
+                    msg_tg = (
+                        f"<b>🚨⚠️ ALERTA: RECIBO EN REVISIÓN MANUAL ⚠️🚨</b>\n\n"
+                        f"<b>Motivo:</b> {motivos_txt}\n"
+                        f"👤 <b>Mensajero:</b> {user['NOMBRE_COMPLETO']}\n"
+                        f"🏍️ <b>Placa asignada:</b> {info['placa_asig']}\n"
+                        f"🔎 <b>Placa leída:</b> {info['placa_leida']}\n"
+                        f"🧾 <b>Factura:</b> {fac_limpia}\n"
+                        f"💰 <b>Valor:</b> ${info['valor']:,.0f}\n\n"
+                        f"🔗 <a href='https://registropagoparqueaderosergem-7ekcgiqo94da3vmybqgmjp.streamlit.app/'>Revisar en Panel SERGEM</a>"
+                    )
+                else:
+                    msg_tg = (
+                        f"<b>📥 Nuevo Recibo de Parqueadero</b>\n\n"
+                        f"👤 <b>Mensajero:</b> {user['NOMBRE_COMPLETO']}\n"
+                        f"🏍️ <b>Placa:</b> {info['placa_asig']} (Leída: {info['placa_leida']})\n"
+                        f"🧾 <b>Factura:</b> {fac_limpia}\n"
+                        f"💰 <b>Valor:</b> ${info['valor']:,.0f}\n"
+                        f"✅ <b>Auditoría:</b> APROBADO\n\n"
+                        f"🔗 <a href='https://registropagoparqueaderosergem-7ekcgiqo94da3vmybqgmjp.streamlit.app/'>Abrir Panel SERGEM</a>"
+                    )
                 enviar_alerta_telegram(msg_tg, async_bg=True)
 
                 if info["estado_aud"] == "APROBADO":
@@ -1312,11 +1348,15 @@ def vista_mensajero(user):
                                 st.error("Verifica que el valor sea mayor a 0 y que el número de factura y la placa no estén vacíos.")
                             else:
                                 fac_limpia = str(n_fac).strip().upper()
-                                estado_aud = "APROBADO" if placa_leida == placa_asig else "REVISION MANUAL"
-                                obs_final = (
-                                    f"Placa recibo ({placa_leida}) distinta a asignada ({placa_asig}). " + obs
-                                    if estado_aud == "REVISION MANUAL" else obs
-                                )
+                                motivos_rev = []
+                                if placa_leida != placa_asig:
+                                    motivos_rev.append(f"Placa recibo ({placa_leida}) distinta a asignada ({placa_asig})")
+                                if not datos["qr_detectado"]:
+                                    motivos_rev.append("Sin código QR DIAN (extraído por OCR)")
+
+                                estado_aud = "REVISION MANUAL" if motivos_rev else "APROBADO"
+                                obs_final = (". ".join(motivos_rev) + ". " + obs).strip() if motivos_rev else obs
+
                                 dialogo_confirmar_recibo(
                                     {
                                         "fecha_recibo": f_recibo,
@@ -1325,6 +1365,8 @@ def vista_mensajero(user):
                                         "placa_leida": placa_leida,
                                         "valor": int(valor),
                                         "cufe_limpio": str(datos["cufe"]).strip(),
+                                        "qr_detectado": bool(datos["qr_detectado"]),
+                                        "motivos_rev": motivos_rev,
                                         "estado_aud": estado_aud,
                                         "obs": obs_final
                                     },
@@ -1423,7 +1465,7 @@ def barra_metricas_en_vivo(es_admin_alerta=False):
                 st.session_state.ultimo_recibo_visto = firma_r
                 evs = [
                     {
-                        "titulo": "Nuevo Recibo",
+                        "titulo": "⚠️ Revisión Manual" if str(r.get("ESTADO_AUDITORIA", "")).upper() == "REVISION MANUAL" else "Nuevo Recibo",
                         "detalle": f"{r.get('MENSAJERO', '')} · {r.get('N_FACTURA', '')} · ${r.get('VALOR', '')}"
                     }
                     for _, r in nuevos.iterrows()
@@ -1439,7 +1481,7 @@ def barra_metricas_en_vivo(es_admin_alerta=False):
     m4.metric("🕒 Última sincronización (COL)", ahora_colombia().strftime("%H:%M:%S"))
 
 # ==============================================================================
-# VISTA GERENCIA (SOLO LECTURA)
+# VISTA GERENCIA (SOLO LECTURA — 1 SOLA LLAMADA cargar_todo())
 # ==============================================================================
 def vista_gerencia(user):
     st.markdown(
@@ -1455,12 +1497,13 @@ def vista_gerencia(user):
         if st.button("🔄 Sincronizar Ahora", type="primary", use_container_width=True):
             sincronizar_datos()
 
-    df_users = cargar_hoja("USUARIOS")
+    todo = cargar_todo()
+    df_users = todo["USUARIOS"]
     mensajeros = df_users[df_users["ROL"].astype(str).str.upper() == "MENSAJERO"] if not df_users.empty else pd.DataFrame()
-    df_rec = cargar_hoja("REGISTRO_RECIBOS")
-    df_con = cargar_hoja("CONSIGNACIONES")
-    df_saldos = cargar_hoja("SALDOS_ANTERIORES")
-    df_log = cargar_hoja("TRAZABILIDAD")
+    df_rec = todo["REGISTRO_RECIBOS"]
+    df_con = todo["CONSIGNACIONES"]
+    df_saldos = todo["SALDOS_ANTERIORES"]
+    df_log = todo["TRAZABILIDAD"]
 
     t_dash, t_liq, t_rec, t_log = st.tabs([
         "📈 Dashboard Ejecutivo",
@@ -1499,7 +1542,7 @@ def vista_gerencia(user):
             st.info("Aún no hay eventos registrados.")
 
 # ==============================================================================
-# VISTA ADMINISTRADOR (JULIETH / JAVIER)
+# VISTA ADMINISTRADOR (JULIETH / JAVIER — 1 SOLA LLAMADA cargar_todo())
 # ==============================================================================
 def vista_admin(user):
     st.markdown(
@@ -1551,12 +1594,13 @@ def vista_admin(user):
         "📜 Trazabilidad"
     ])
 
-    df_users = cargar_hoja("USUARIOS")
+    todo = cargar_todo()
+    df_users = todo["USUARIOS"]
     mensajeros = df_users[df_users["ROL"].astype(str).str.upper() == "MENSAJERO"] if not df_users.empty else pd.DataFrame()
-    df_rec = cargar_hoja("REGISTRO_RECIBOS")
-    df_con = cargar_hoja("CONSIGNACIONES")
-    df_saldos = cargar_hoja("SALDOS_ANTERIORES")
-    df_log = cargar_hoja("TRAZABILIDAD")
+    df_rec = todo["REGISTRO_RECIBOS"]
+    df_con = todo["CONSIGNACIONES"]
+    df_saldos = todo["SALDOS_ANTERIORES"]
+    df_log = todo["TRAZABILIDAD"]
 
     with t_dash:
         render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log)
