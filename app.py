@@ -38,7 +38,6 @@ st.markdown("""
     header [data-testid="stToolbar"] {visibility: hidden;}
     .stAppDeployButton {display: none;}
 
-    /* Tarjetas KPI corporativas */
     div[data-testid="stMetric"] {
         background-color: #FFFFFF;
         border: 1px solid #E6E9EF;
@@ -57,13 +56,11 @@ st.markdown("""
         font-weight: 700;
     }
 
-    /* Botones */
     .stButton>button {
         border-radius: 8px;
         font-weight: 600;
     }
 
-    /* Botón WhatsApp */
     .whatsapp-btn {
         display: inline-block;
         background-color: #25D366;
@@ -79,7 +76,6 @@ st.markdown("""
         color: white !important;
     }
 
-    /* Encabezado corporativo */
     .corp-banner {
         background: linear-gradient(90deg, #1B365D 0%, #2B4C7E 100%);
         color: white;
@@ -108,6 +104,9 @@ APPS_SCRIPT_URL = st.secrets["APPS_SCRIPT_URL"]
 # ==============================================================================
 @st.cache_data(ttl=60, show_spinner=False)
 def cargar_hoja(nombre_hoja):
+    return cargar_hoja_sin_cache(nombre_hoja)
+
+def cargar_hoja_sin_cache(nombre_hoja):
     resp = requests.get(APPS_SCRIPT_URL, params={"hoja": nombre_hoja}, timeout=30)
     resp.raise_for_status()
     data_json = resp.json()
@@ -502,7 +501,7 @@ if "ultimo_whatsapp" not in st.session_state:
     st.session_state.ultimo_whatsapp = None
 
 # ==============================================================================
-# SISTEMA DE LOGIN (PROPORCIONADO Y CORPORATIVO)
+# SISTEMA DE LOGIN
 # ==============================================================================
 def mostrar_login():
     st.markdown("<br>", unsafe_allow_html=True)
@@ -755,18 +754,30 @@ def vista_mensajero(user):
                             if valor <= 0 or not n_fac or not placa_leida:
                                 st.error("Verifica que el valor sea mayor a 0 y que el número de factura y la placa no estén vacíos.")
                             else:
-                                with st.spinner("Validando duplicados y guardando de forma segura..."):
-                                    st.cache_data.clear()
-                                    df_rec = cargar_hoja("REGISTRO_RECIBOS")
-                                    dup_cufe = (datos["cufe"] != "") and (not df_rec.empty) and (datos["cufe"] in df_rec["CUFE"].astype(str).values)
-                                    dup_fac = (not df_rec.empty) and (n_fac in df_rec["N_FACTURA"].astype(str).values)
+                                with st.spinner("Validando duplicados en tiempo real y guardando..."):
+                                    # Lectura directa sin caché para evitar envíos duplicados por doble clic
+                                    df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS")
+                                    cufe_limpio = str(datos["cufe"]).strip()
+                                    fac_limpia = str(n_fac).strip().upper()
+
+                                    dup_cufe = (
+                                        (cufe_limpio != "") and
+                                        (not df_rec.empty) and
+                                        ("CUFE" in df_rec.columns) and
+                                        (cufe_limpio in df_rec["CUFE"].astype(str).str.strip().values)
+                                    )
+                                    dup_fac = (
+                                        (not df_rec.empty) and
+                                        ("N_FACTURA" in df_rec.columns) and
+                                        (fac_limpia in df_rec["N_FACTURA"].astype(str).str.strip().str.upper().values)
+                                    )
 
                                     if dup_cufe or dup_fac:
-                                        registrar_log(user["USUARIO"], user["ROL"], "INTENTO_DUPLICADO", f"Factura duplicada bloqueada: {n_fac}")
-                                        st.error(f"DUPLICADO DETECTADO: La factura {n_fac} ya fue registrada anteriormente.")
+                                        registrar_log(user["USUARIO"], user["ROL"], "INTENTO_DUPLICADO", f"Factura duplicada bloqueada: {fac_limpia}")
+                                        st.error(f"DUPLICADO DETECTADO: La factura {fac_limpia} ya fue registrada anteriormente.")
                                     else:
                                         id_reg = str(uuid.uuid4())[:8].upper()
-                                        nombre_archivo = f"{f_recibo.strftime('%Y%m%d')}_{placa_asig}_{n_fac}_{valor}.jpg"
+                                        nombre_archivo = f"{f_recibo.strftime('%Y%m%d')}_{placa_asig}_{fac_limpia}_{valor}.jpg"
                                         id_archivo_drive = subir_soporte_drive(img_bytes, nombre_archivo, tipo="recibo", mime_type="image/jpeg")
 
                                         estado_aud = "APROBADO" if placa_leida == placa_asig else "REVISION MANUAL"
@@ -782,9 +793,9 @@ def vista_mensajero(user):
                                             user["NOMBRE_COMPLETO"],
                                             placa_asig,
                                             placa_leida,
-                                            n_fac,
+                                            fac_limpia,
                                             int(valor),
-                                            datos["cufe"],
+                                            cufe_limpio,
                                             id_archivo_drive,
                                             estado_aud,
                                             obs,
@@ -792,11 +803,11 @@ def vista_mensajero(user):
                                             ""
                                         ]
                                         agregar_fila_sheet("REGISTRO_RECIBOS", nueva_fila)
-                                        registrar_log(user["USUARIO"], user["ROL"], "CARGA_RECIBO", f"ID {id_reg} | Factura {n_fac} | Placa {placa_leida} | ${valor:,}")
+                                        registrar_log(user["USUARIO"], user["ROL"], "CARGA_RECIBO", f"ID {id_reg} | Factura {fac_limpia} | Placa {placa_leida} | ${valor:,}")
                                         st.cache_data.clear()
 
                                         st.session_state.msg_exito_recibo = (
-                                            f"✅ Recibo registrado con éxito (ID: {id_reg} | Factura: {n_fac} | Valor: ${valor:,.0f}). "
+                                            f"✅ Recibo registrado con éxito (ID: {id_reg} | Factura: {fac_limpia} | Valor: ${valor:,.0f}). "
                                             "El formulario ha sido limpiado para un nuevo registro."
                                         )
                                         st.session_state.upload_key += 1
@@ -865,7 +876,7 @@ def vista_mensajero(user):
             st.info("Aún no tienes consignaciones registradas.")
 
 # ==============================================================================
-# FRAGMENTO DE MONITOREO AUTOMÁTICO (HORA COLOMBIA, SIN INTERRUMPIR AL USUARIO)
+# FRAGMENTO DE MONITOREO AUTOMÁTICO
 # ==============================================================================
 @st.fragment(run_every=60)
 def barra_metricas_en_vivo():
@@ -881,7 +892,7 @@ def barra_metricas_en_vivo():
     m4.metric("🕒 Última sincronización (COL)", ahora_colombia().strftime("%H:%M:%S"))
 
 # ==============================================================================
-# VISTA GERENCIA (SOLO LECTURA PARA ADMINISTRACIÓN Y GERENCIA GENERAL)
+# VISTA GERENCIA (SOLO LECTURA)
 # ==============================================================================
 def vista_gerencia(user):
     st.markdown(
@@ -960,6 +971,25 @@ def vista_admin(user):
     barra_metricas_en_vivo()
     st.markdown("<br>", unsafe_allow_html=True)
 
+    # Aviso persistente de WhatsApp en la parte superior para que nunca se pierda
+    if st.session_state.ultimo_whatsapp:
+        wa = st.session_state.ultimo_whatsapp
+        with st.container(border=True):
+            cw1, cw2 = st.columns([4, 1])
+            with cw1:
+                st.success(f"✅ Pago procesado para **{wa['nombre']}**.")
+                if wa["url"]:
+                    st.markdown(
+                        f'<a href="{wa["url"]}" target="_blank" class="whatsapp-btn">📲 Notificar por WhatsApp a {wa["nombre"]}</a>',
+                        unsafe_allow_html=True
+                    )
+                else:
+                    st.warning(f"{wa['nombre']} aún no tiene celular en la columna H de USUARIOS.")
+            with cw2:
+                if st.button("Cerrar aviso", use_container_width=True):
+                    st.session_state.ultimo_whatsapp = None
+                    st.rerun()
+
     t_dash, t_pagos, t_recibos, t_liq, t_log = st.tabs([
         "📈 Dashboard KPIs",
         "💳 Procesar Pagos (Buzón / Subida)",
@@ -979,24 +1009,9 @@ def vista_admin(user):
         render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log)
 
     # --------------------------------------------------------------------------
-    # TAB 2: PROCESAR PAGOS (BUZÓN / SUBIDA + TIPO DE MOVIMIENTO + ANTIDUPLICADOS)
+    # TAB 2: PROCESAR PAGOS (CON VISTA PREVIA DE RECIBOS A CRUZAR)
     # --------------------------------------------------------------------------
     with t_pagos:
-        if st.session_state.ultimo_whatsapp:
-            wa = st.session_state.ultimo_whatsapp
-            st.success(f"✅ Pago procesado para **{wa['nombre']}**.")
-            if wa["url"]:
-                st.markdown(
-                    f'<a href="{wa["url"]}" target="_blank" class="whatsapp-btn">📲 Notificar por WhatsApp a {wa["nombre"]}</a>',
-                    unsafe_allow_html=True
-                )
-            else:
-                st.warning(f"{wa['nombre']} aún no tiene celular en la columna H de USUARIOS.")
-            if st.button("Cerrar aviso de WhatsApp"):
-                st.session_state.ultimo_whatsapp = None
-                st.rerun()
-            st.markdown("---")
-
         origen = st.radio(
             "¿De dónde deseas tomar el comprobante de transferencia?",
             ["📥 Desde Buzón de Drive", "📤 Subir comprobante manualmente"],
@@ -1097,6 +1112,20 @@ def vista_admin(user):
                             default=opciones_vinc[:1],
                             key=f"pago_vinc_{k_suf}_{placa_m}"
                         )
+                        # Vista previa rápida del recibo seleccionado antes de cruzar
+                        if sel_vincs:
+                            cols_prev = st.columns(min(len(sel_vincs), 3))
+                            for idx_pv, lbl_pv in enumerate(sel_vincs[:3]):
+                                r_pv = mapa_rec[lbl_pv]
+                                if cols_prev[idx_pv].button(
+                                    f"👁️ Ver Recibo {r_pv['N_FACTURA']}",
+                                    key=f"btn_pv_{k_suf}_{r_pv['ID_REGISTRO']}",
+                                    use_container_width=True
+                                ):
+                                    mostrar_soporte_privado(
+                                        r_pv.get("LINK_FOTO_DRIVE", ""),
+                                        f"Recibo {r_pv['N_FACTURA']} | {r_pv['FECHA_RECIBO']} | ${r_pv['VALOR']}"
+                                    )
                     else:
                         st.info("ℹ️ Este mensajero no tiene recibos pendientes por pagar. El movimiento se registrará automáticamente como **ANTICIPO GENERAL**.")
                 else:
@@ -1122,8 +1151,7 @@ def vista_admin(user):
                     if val_tr <= 0:
                         st.error("El valor transferido debe ser mayor a 0.")
                     else:
-                        st.cache_data.clear()
-                        df_con_fresh = cargar_hoja("CONSIGNACIONES")
+                        df_con_fresh = cargar_hoja_sin_cache("CONSIGNACIONES")
                         dup_ref = False
                         if ref_tr and not df_con_fresh.empty and "OBSERVACIONES" in df_con_fresh.columns:
                             dup_ref = df_con_fresh["OBSERVACIONES"].astype(str).str.contains(re.escape(ref_tr), case=False, na=False).any()
