@@ -797,9 +797,22 @@ def calcular_liquidacion_dinamica(quincena_sel, mensajeros, df_rec, df_con, df_s
 # DIÁLOGOS DE CONFIRMACIÓN Y CANDADO ANTI-DOBLE CLIC
 # ==============================================================================
 @st.dialog("Confirmar Registro de Recibo")
-def dialogo_confirmar_recibo(info, img_bytes, user):
+def dialogo_confirmar_recibo(info, img_bytes, user, mensajero_destino=None, es_carga_admin=False):
+    titular = mensajero_destino if (es_carga_admin and mensajero_destino) else user
+    ext = str(info.get("ext", "jpg")).lower().lstrip(".") or "jpg"
+    mime_type = str(info.get("mime_type", "image/jpeg"))
+
     st.write("Verifica que los datos estén correctos antes de enviar:")
-    st.markdown(
+    detalle_md = ""
+    if es_carga_admin:
+        detalle_md += (
+            f"- **Mensajero titular:** {titular['NOMBRE_COMPLETO']} (`{titular['USUARIO']}`)\n"
+            f"- **Registrado por:** {user['NOMBRE_COMPLETO']} (Carga manual ADMIN)\n"
+        )
+        if info.get("motivo_carga"):
+            detalle_md += f"- **Motivo contingencia:** {info['motivo_carga']}\n"
+
+    detalle_md += (
         f"- **Fecha:** {info['fecha_recibo'].strftime('%Y-%m-%d')}\n"
         f"- **Factura / Recibo:** `{info['fac_limpia']}`\n"
         f"- **Placa asignada:** `{info['placa_asig']}` | **Placa leída:** `{info['placa_leida']}`\n"
@@ -807,15 +820,17 @@ def dialogo_confirmar_recibo(info, img_bytes, user):
         f"- **QR DIAN detectado:** `{'SÍ' if info['qr_detectado'] else 'NO'}`\n"
         f"- **Estado auditoría:** `{info['estado_aud']}`"
     )
+    st.markdown(detalle_md)
+
     if info["motivos_rev"]:
-        st.warning("⚠️ **Revisión manual requerida por:** " + ", ".join(info["motivos_rev"]))
+        st.warning("⚠️ **Observación de validación:** " + ", ".join(info["motivos_rev"]))
 
     c1, c2 = st.columns(2)
     if c2.button("❌ Cancelar", use_container_width=True, disabled=st.session_state.procesando_recibo):
         st.rerun()
 
     if c1.button(
-        "✅ Sí, Enviar Recibo",
+        "✅ Sí, Registrar Recibo" if es_carga_admin else "✅ Sí, Enviar Recibo",
         type="primary",
         use_container_width=True,
         disabled=st.session_state.procesando_recibo
@@ -840,22 +855,28 @@ def dialogo_confirmar_recibo(info, img_bytes, user):
                 )
 
                 if dup_cufe or dup_fac:
-                    registrar_log(user["USUARIO"], user["ROL"], "INTENTO_DUPLICADO", f"Factura duplicada bloqueada: {fac_limpia}")
+                    evento_dup = "INTENTO_DUPLICADO_MANUAL" if es_carga_admin else "INTENTO_DUPLICADO"
+                    registrar_log(
+                        user["USUARIO"],
+                        user["ROL"],
+                        evento_dup,
+                        f"Factura duplicada bloqueada: {fac_limpia} (Titular: {titular['NOMBRE_COMPLETO']})"
+                    )
                     st.error(f"DUPLICADO DETECTADO: La factura {fac_limpia} ya fue registrada anteriormente.")
                     st.session_state.procesando_recibo = False
                     return
 
                 id_reg = str(uuid.uuid4())[:8].upper()
-                nombre_archivo = f"{info['fecha_recibo'].strftime('%Y%m%d')}_{info['placa_asig']}_{fac_limpia}_{info['valor']}.jpg"
-                id_archivo_drive = subir_soporte_drive(img_bytes, nombre_archivo, tipo="recibo", mime_type="image/jpeg")
+                nombre_archivo = f"{info['fecha_recibo'].strftime('%Y%m%d')}_{info['placa_asig']}_{fac_limpia}_{info['valor']}.{ext}"
+                id_archivo_drive = subir_soporte_drive(img_bytes, nombre_archivo, tipo="recibo", mime_type=mime_type)
 
                 nueva_fila = [
                     id_reg,
                     ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
                     info["fecha_recibo"].strftime("%Y-%m-%d"),
                     obtener_quincena(info["fecha_recibo"]),
-                    user["USUARIO"],
-                    user["NOMBRE_COMPLETO"],
+                    titular["USUARIO"],
+                    titular["NOMBRE_COMPLETO"],
                     info["placa_asig"],
                     info["placa_leida"],
                     fac_limpia,
@@ -869,29 +890,45 @@ def dialogo_confirmar_recibo(info, img_bytes, user):
                 ]
                 agregar_fila_sheet("REGISTRO_RECIBOS", nueva_fila)
 
-                # Tareas secundarias en paralelo (no hacen esperar al mensajero)
-                registrar_log(user["USUARIO"], user["ROL"], "CARGA_RECIBO", f"ID {id_reg} | Factura {fac_limpia} | Placa {info['placa_leida']} | ${info['valor']:,}", async_bg=True)
+                # Tareas secundarias en paralelo (no hacen esperar al usuario)
+                if es_carga_admin:
+                    evento_log = "CARGA_RECIBO_MANUAL_ADMIN"
+                    detalle_log = (
+                        f"ID {id_reg} | Mensajero: {titular['NOMBRE_COMPLETO']} ({titular['USUARIO']}) | "
+                        f"Factura {fac_limpia} | Placa {info['placa_leida']} | ${info['valor']:,} | "
+                        f"Estado: {info['estado_aud']} | Motivo: {info.get('motivo_carga', 'N/A')}"
+                    )
+                else:
+                    evento_log = "CARGA_RECIBO"
+                    detalle_log = f"ID {id_reg} | Factura {fac_limpia} | Placa {info['placa_leida']} | ${info['valor']:,}"
+
+                registrar_log(user["USUARIO"], user["ROL"], evento_log, detalle_log, async_bg=True)
+
+                etiqueta_origen = f"\n🛠️ <b>Carga manual por:</b> {user['NOMBRE_COMPLETO']}" if es_carga_admin else ""
+                motivo_tg = f"\n📌 <b>Motivo:</b> {info.get('motivo_carga', '')}" if (es_carga_admin and info.get("motivo_carga")) else ""
 
                 if info["estado_aud"] == "REVISION MANUAL":
                     motivos_txt = " • ".join(info["motivos_rev"]) if info["motivos_rev"] else "Validación requerida"
                     msg_tg = (
                         f"<b>🚨⚠️ ALERTA: RECIBO EN REVISIÓN MANUAL ⚠️🚨</b>\n\n"
                         f"<b>Motivo:</b> {motivos_txt}\n"
-                        f"👤 <b>Mensajero:</b> {user['NOMBRE_COMPLETO']}\n"
+                        f"👤 <b>Mensajero:</b> {titular['NOMBRE_COMPLETO']}\n"
                         f"🏍️ <b>Placa asignada:</b> {info['placa_asig']}\n"
                         f"🔎 <b>Placa leída:</b> {info['placa_leida']}\n"
                         f"🧾 <b>Factura:</b> {fac_limpia}\n"
-                        f"💰 <b>Valor:</b> ${info['valor']:,.0f}\n\n"
+                        f"💰 <b>Valor:</b> ${info['valor']:,.0f}"
+                        f"{etiqueta_origen}{motivo_tg}\n\n"
                         f"🔗 <a href='https://registropagoparqueaderosergem-7ekcgiqo94da3vmybqgmjp.streamlit.app/'>Revisar en Panel SERGEM</a>"
                     )
                 else:
                     msg_tg = (
-                        f"<b>📥 Nuevo Recibo de Parqueadero</b>\n\n"
-                        f"👤 <b>Mensajero:</b> {user['NOMBRE_COMPLETO']}\n"
+                        f"<b>📥 Nuevo Recibo de Parqueadero{' (Carga Manual)' if es_carga_admin else ''}</b>\n\n"
+                        f"👤 <b>Mensajero:</b> {titular['NOMBRE_COMPLETO']}\n"
                         f"🏍️ <b>Placa:</b> {info['placa_asig']} (Leída: {info['placa_leida']})\n"
                         f"🧾 <b>Factura:</b> {fac_limpia}\n"
                         f"💰 <b>Valor:</b> ${info['valor']:,.0f}\n"
-                        f"✅ <b>Auditoría:</b> APROBADO\n\n"
+                        f"✅ <b>Auditoría:</b> APROBADO"
+                        f"{etiqueta_origen}{motivo_tg}\n\n"
                         f"🔗 <a href='https://registropagoparqueaderosergem-7ekcgiqo94da3vmybqgmjp.streamlit.app/'>Abrir Panel SERGEM</a>"
                     )
                 enviar_alerta_telegram(msg_tg, async_bg=True)
@@ -900,11 +937,21 @@ def dialogo_confirmar_recibo(info, img_bytes, user):
                     conciliar_anticipos_backend(user["USUARIO"], user["ROL"], info["placa_asig"], async_bg=True)
 
                 st.cache_data.clear()
-                st.session_state.msg_exito_recibo = (
-                    f"✅ Recibo registrado con éxito (ID: {id_reg} | Factura: {fac_limpia} | Valor: ${info['valor']:,.0f}). "
-                    "El formulario ha sido limpiado para un nuevo registro."
-                )
-                st.session_state.upload_key += 1
+                if es_carga_admin:
+                    st.session_state.ultimo_recibo_visto = (len(df_rec) + 1, id_reg)
+                    st.session_state.ultimo_mensajero_recibo_admin = titular["NOMBRE_COMPLETO"]
+                    st.session_state.msg_exito_recibo_admin = (
+                        f"✅ Recibo registrado manualmente para **{titular['NOMBRE_COMPLETO']}** "
+                        f"(ID: {id_reg} | Factura: {fac_limpia} | Valor: ${info['valor']:,.0f} | Estado: {info['estado_aud']}). "
+                        "El formulario está listo para cargar otro recibo."
+                    )
+                    st.session_state.recibo_admin_key += 1
+                else:
+                    st.session_state.msg_exito_recibo = (
+                        f"✅ Recibo registrado con éxito (ID: {id_reg} | Factura: {fac_limpia} | Valor: ${info['valor']:,.0f}). "
+                        "El formulario ha sido limpiado para un nuevo registro."
+                    )
+                    st.session_state.upload_key += 1
         except Exception as e:
             st.error(f"Error guardando recibo: {e}")
             st.session_state.procesando_recibo = False
@@ -1004,7 +1051,10 @@ for key_def, val_def in [
     ("user", None),
     ("upload_key", 0),
     ("pago_key", 0),
+    ("recibo_admin_key", 0),
     ("msg_exito_recibo", None),
+    ("msg_exito_recibo_admin", None),
+    ("ultimo_mensajero_recibo_admin", None),
     ("ultimo_whatsapp", None),
     ("ultimo_recibo_visto", None),
     ("alerta_escritorio_pendiente", None),
@@ -1586,9 +1636,10 @@ def vista_admin(user):
                     st.session_state.ultimo_whatsapp = None
                     st.rerun()
 
-    t_dash, t_pagos, t_recibos, t_liq, t_log = st.tabs([
+    t_dash, t_pagos, t_subir_recibo, t_recibos, t_liq, t_log = st.tabs([
         "📈 Dashboard KPIs",
         "💳 Procesar Pagos (Buzón / Subida)",
+        "📤 Subir Recibo Manual",
         "🔍 Recibos en la Nube",
         "📊 Liquidación y Matriz",
         "📜 Trazabilidad"
@@ -1791,9 +1842,196 @@ def vista_admin(user):
                         )
 
     # --------------------------------------------------------------------------
-    # TAB 3: RECIBOS EN LA NUBE
+    # TAB 3: SUBIR RECIBO MANUAL (CONTINGENCIA ADMIN)
+    # --------------------------------------------------------------------------
+    with t_subir_recibo:
+        if st.session_state.msg_exito_recibo_admin:
+            st.success(st.session_state.msg_exito_recibo_admin)
+            st.session_state.msg_exito_recibo_admin = None
+
+        st.info(
+            "Carga de contingencia: usa esta opción cuando un mensajero no pueda subir sus recibos "
+            "(por ejemplo, celular sin memoria, fallas de red o cámara dañada). "
+            "El recibo quedará registrado directamente en el historial y la liquidación del mensajero seleccionado."
+        )
+
+        if mensajeros.empty:
+            st.warning("No hay mensajeros activos registrados en la hoja USUARIOS.")
+        else:
+            lista_mens_rec = sorted(mensajeros["NOMBRE_COMPLETO"].tolist())
+            idx_mens_def = 0
+            if st.session_state.ultimo_mensajero_recibo_admin in lista_mens_rec:
+                idx_mens_def = lista_mens_rec.index(st.session_state.ultimo_mensajero_recibo_admin)
+
+            c_sel_m, c_info_m = st.columns([1.8, 1.2])
+            sel_mens_rec = c_sel_m.selectbox(
+                "👤 Mensajero al que pertenece el recibo:",
+                options=lista_mens_rec,
+                index=idx_mens_def,
+                key=f"adm_rec_mens_{st.session_state.recibo_admin_key}"
+            )
+            m_info_rec = mensajeros[mensajeros["NOMBRE_COMPLETO"] == sel_mens_rec].iloc[0].to_dict()
+            placa_asig_rec = str(m_info_rec["PLACA_ASIGNADA"]).upper().strip()
+            vehiculo_rec = str(m_info_rec.get("TIPO_VEHICULO", "")).strip()
+            with c_info_m:
+                st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+                st.caption(f"Placa asignada: **`{placa_asig_rec}`** &nbsp;|&nbsp; Vehículo: **`{vehiculo_rec}`**")
+
+            archivo_rec_adm = st.file_uploader(
+                "Sube la foto o PDF del recibo de parqueadero",
+                type=["jpg", "jpeg", "png", "webp", "pdf"],
+                key=f"up_recibo_adm_{st.session_state.recibo_admin_key}"
+            )
+
+            if archivo_rec_adm is not None:
+                img_bytes_adm = archivo_rec_adm.getvalue()
+                nombre_orig_adm = archivo_rec_adm.name
+                ext_adm = nombre_orig_adm.rsplit(".", 1)[-1].lower() if "." in nombre_orig_adm else "jpg"
+                es_pdf_adm = (ext_adm == "pdf")
+                mime_map = {
+                    "pdf": "application/pdf",
+                    "png": "image/png",
+                    "webp": "image/webp",
+                    "jpg": "image/jpeg",
+                    "jpeg": "image/jpeg",
+                }
+                mime_adm = mime_map.get(ext_adm, "image/jpeg")
+
+                col_img_adm, col_form_adm = st.columns([1, 1.3])
+                with col_img_adm:
+                    if es_pdf_adm:
+                        st.info(f"📄 Documento PDF cargado: **{nombre_orig_adm}**")
+                    else:
+                        st.image(img_bytes_adm, caption=f"Vista previa ({nombre_orig_adm})", use_container_width=True)
+
+                with col_form_adm:
+                    datos_adm = {
+                        "n_factura": "",
+                        "fecha_recibo": hoy_colombia().strftime("%Y-%m-%d"),
+                        "valor": 0,
+                        "cufe": "",
+                        "placa_recibo": "",
+                        "qr_detectado": False,
+                        "calidad_ok": False
+                    }
+                    if not es_pdf_adm:
+                        with st.spinner("Analizando QR DIAN y extrayendo datos..."):
+                            try:
+                                datos_adm = analizar_recibo(img_bytes_adm)
+                            except Exception:
+                                st.warning("⚠️ No se pudo ejecutar la lectura automática en esta imagen. Ingresa los datos manualmente.")
+
+                    if es_pdf_adm:
+                        st.info("📄 PDF cargado: ingresa y verifica los datos del recibo manualmente.")
+                    elif datos_adm["qr_detectado"]:
+                        st.success("✅ Código QR DIAN leído correctamente.")
+                    elif datos_adm["calidad_ok"]:
+                        st.warning("⚠️ No se detectó QR, pero se extrajeron datos por OCR. Verifica los campos.")
+                    else:
+                        st.warning("⚠️ No se pudo leer el QR ni extraer todos los datos automáticamente. Puedes digitarlos manualmente.")
+
+                    if datos_adm["placa_recibo"] and datos_adm["placa_recibo"] != placa_asig_rec:
+                        st.warning(
+                            f"⚠️ Atención: La placa detectada ({datos_adm['placa_recibo']}) es diferente a la placa asignada "
+                            f"de {sel_mens_rec} ({placa_asig_rec})."
+                        )
+
+                    try:
+                        fecha_def_adm = datetime.strptime(datos_adm["fecha_recibo"], "%Y-%m-%d").date()
+                    except Exception:
+                        fecha_def_adm = hoy_colombia()
+
+                    motivos_base = []
+                    if es_pdf_adm:
+                        motivos_base.append("Soporte PDF (sin lectura QR automática)")
+                    elif not datos_adm["qr_detectado"]:
+                        motivos_base.append("Sin código QR DIAN (carga manual admin)")
+
+                    placa_difiere_ocr = bool(datos_adm["placa_recibo"] and datos_adm["placa_recibo"] != placa_asig_rec)
+                    idx_est_def = 1 if (motivos_base or placa_difiere_ocr) else 0
+
+                    with st.form(f"form_recibo_admin_{st.session_state.recibo_admin_key}_{placa_asig_rec}"):
+                        c_r1, c_r2 = st.columns(2)
+                        f_rec_adm = c_r1.date_input("Fecha del recibo", value=fecha_def_adm)
+                        val_adm = c_r2.number_input("Valor Total ($ COP)", min_value=0, step=500, value=int(datos_adm["valor"]))
+
+                        c_r3, c_r4 = st.columns(2)
+                        n_fac_adm = c_r3.text_input("Número de Factura / Recibo", value=datos_adm["n_factura"])
+                        placa_leida_adm = c_r4.text_input(
+                            "Placa en el recibo",
+                            value=datos_adm["placa_recibo"],
+                            placeholder=f"Ej: {placa_asig_rec}"
+                        ).upper().strip()
+
+                        motivo_carga = st.selectbox(
+                            "Motivo de la carga manual:",
+                            [
+                                "Celular del mensajero sin memoria / almacenamiento lleno",
+                                "Falla de red / datos móviles del mensajero",
+                                "Equipo dañado o sin cámara funcional",
+                                "Soporte recibido por WhatsApp / correo",
+                                "Otro (especificar en observaciones)"
+                            ]
+                        )
+
+                        estado_aud_adm = st.selectbox(
+                            "Estado inicial de auditoría:",
+                            ["APROBADO", "REVISION MANUAL"],
+                            index=idx_est_def,
+                            help="Puedes aprobarlo de inmediato tras verificar la tirilla o dejarlo en Revisión Manual."
+                        )
+
+                        obs_extra_adm = st.text_input("Observaciones adicionales (opcional)")
+                        enviar_adm = st.form_submit_button(
+                            "Registrar Recibo para el Mensajero",
+                            type="primary",
+                            use_container_width=True
+                        )
+
+                        if enviar_adm:
+                            if val_adm <= 0 or not str(n_fac_adm).strip() or not placa_leida_adm:
+                                st.error("Verifica que el valor sea mayor a 0 y que el número de factura y la placa no estén vacíos.")
+                            else:
+                                fac_limpia_adm = str(n_fac_adm).strip().upper()
+                                motivos_rev_adm = list(motivos_base)
+                                if placa_leida_adm != placa_asig_rec:
+                                    motivos_rev_adm.append(f"Placa recibo ({placa_leida_adm}) distinta a asignada ({placa_asig_rec})")
+
+                                prefijo_obs = f"[Carga manual por {user['NOMBRE_COMPLETO']} | Motivo: {motivo_carga}]"
+                                partes_obs = [prefijo_obs]
+                                if motivos_rev_adm:
+                                    partes_obs.append(". ".join(motivos_rev_adm) + ".")
+                                if str(obs_extra_adm).strip():
+                                    partes_obs.append(str(obs_extra_adm).strip())
+                                obs_final_adm = " ".join(partes_obs)
+
+                                dialogo_confirmar_recibo(
+                                    {
+                                        "fecha_recibo": f_rec_adm,
+                                        "fac_limpia": fac_limpia_adm,
+                                        "placa_asig": placa_asig_rec,
+                                        "placa_leida": placa_leida_adm,
+                                        "valor": int(val_adm),
+                                        "cufe_limpio": str(datos_adm["cufe"]).strip(),
+                                        "qr_detectado": bool(datos_adm["qr_detectado"]),
+                                        "motivos_rev": motivos_rev_adm,
+                                        "estado_aud": estado_aud_adm,
+                                        "obs": obs_final_adm,
+                                        "motivo_carga": motivo_carga,
+                                        "ext": ext_adm,
+                                        "mime_type": mime_adm
+                                    },
+                                    img_bytes_adm,
+                                    user,
+                                    mensajero_destino=m_info_rec,
+                                    es_carga_admin=True
+                                )
+
+    # --------------------------------------------------------------------------
+    # TAB 4: RECIBOS EN LA NUBE
     # --------------------------------------------------------------------------
     with t_recibos:
+        st.caption("¿Un mensajero no pudo subir un recibo por falta de memoria o fallas en el celular? Usa la pestaña **📤 Subir Recibo Manual**.")
         if df_rec.empty:
             st.info("No hay recibos registrados todavía.")
         else:
@@ -1841,13 +2079,13 @@ def vista_admin(user):
                         st.rerun()
 
     # --------------------------------------------------------------------------
-    # TAB 4: LIQUIDACIÓN Y MATRIZ DIARIA
+    # TAB 5: LIQUIDACIÓN Y MATRIZ DIARIA
     # --------------------------------------------------------------------------
     with t_liq:
         render_liquidacion_y_matriz(mensajeros, df_rec, df_con, df_saldos, df_log)
 
     # --------------------------------------------------------------------------
-    # TAB 5: TRAZABILIDAD
+    # TAB 6: TRAZABILIDAD
     # --------------------------------------------------------------------------
     with t_log:
         if not df_log.empty:
