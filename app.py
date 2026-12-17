@@ -249,6 +249,155 @@ def estilo_semaforo(val):
     return ""
 
 # ==============================================================================
+# GENERADOR DE INFORME GERENCIAL EN EXCEL (.XLSX) CON FORMATO CORPORATIVO
+# ==============================================================================
+def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        # 1. Hoja Resumen Ejecutivo
+        total_consig = int(df_liq["CONSIGNADO"].sum()) if not df_liq.empty else 0
+        total_gasto = int(df_liq["PARQUEADERO"].sum()) if not df_liq.empty else 0
+        pend_leg = int(df_liq["PEND_LEGALIZAR"].sum()) if not df_liq.empty else 0
+        saldo_fav_ant = int(df_liq["SALDO_FAV_ANT"].sum()) if not df_liq.empty else 0
+        cartera_fav = int(df_liq[df_liq["SALDO_FINAL"] > 0]["SALDO_FINAL"].sum()) if not df_liq.empty else 0
+        reembolso_m = int(abs(df_liq[df_liq["SALDO_FINAL"] < 0]["SALDO_FINAL"].sum())) if not df_liq.empty else 0
+        saldo_neto = cartera_fav - reembolso_m
+
+        tot_rec = len(df_rec_q) if not df_rec_q.empty else 0
+        aprob = len(df_rec_q[df_rec_q["ESTADO_AUDITORIA"].astype(str).str.upper() == "APROBADO"]) if not df_rec_q.empty else 0
+        tasa_aprob = (aprob / tot_rec) if tot_rec > 0 else 1.0
+        dups_bloq = len(df_log[df_log["ACCION"].astype(str).str.contains("DUPLICADO", case=False, na=False)]) if (not df_log.empty and "ACCION" in df_log.columns) else 0
+
+        resumen_rows = [
+            ["INFORME GERENCIAL - CONTROL DE PARQUEADEROS ENVIGADO", ""],
+            ["Quincena Analizada", quincena_sel],
+            ["Fecha de Generación (COL)", ahora_colombia().strftime("%Y-%m-%d %H:%M:%S")],
+            ["", ""],
+            ["1. EJECUCIÓN DE LA QUINCENA", "VALOR ($ COP)"],
+            ["Total Consignado en Quincena", total_consig],
+            ["Total Gastado (Recibos Aprobados)", total_gasto],
+            ["Total Pendiente por Legalizar", pend_leg],
+            ["", ""],
+            ["2. DESGLOSE DE SALDOS Y CIERRE", "VALOR ($ COP)"],
+            ["Saldos a Favor Anteriores (Arrastre)", saldo_fav_ant],
+            ["Saldo a Favor SERGEM (Neto Positivos)", cartera_fav],
+            ["Reembolso a Mensajeros (Saldo en Contra)", reembolso_m],
+            ["Saldo Neto Consolidado", saldo_neto],
+            ["", ""],
+            ["3. CONTROL OPERATIVO Y ANTIFRAUDE", "VALOR"],
+            ["Total Recibos Registrados en Quincena", tot_rec],
+            ["Recibos Aprobados", aprob],
+            ["Tasa de Aprobación Automática", tasa_aprob],
+            ["Intentos de Duplicados Bloqueados (Histórico)", dups_bloq],
+        ]
+        pd.DataFrame(resumen_rows).to_excel(writer, sheet_name="Resumen_Ejecutivo", index=False, header=False)
+
+        if not df_liq.empty:
+            res_flota = df_liq.groupby("FLOTA")[["CONSIGNADO", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FINAL"]].sum().reset_index()
+            res_flota.to_excel(writer, sheet_name="Resumen_Ejecutivo", startrow=22, index=False)
+
+        # 2. Hoja Liquidación Quincenal
+        df_liq_exp = df_liq.copy()
+        if not df_liq_exp.empty:
+            df_liq_exp["%_LEGALIZADO"] = df_liq_exp["%_LEGALIZADO"] / 100.0
+        df_liq_exp.to_excel(writer, sheet_name="Liquidacion_Quincenal", index=False)
+
+        # 3. Hoja Matriz Diaria
+        if not df_rec_q.empty:
+            rec_ap = df_rec_q[df_rec_q["ESTADO_AUDITORIA"].astype(str).str.upper() == "APROBADO"].copy()
+            if not rec_ap.empty:
+                rec_ap["VAL_NUM"] = rec_ap["VALOR"].apply(a_numero)
+                matriz = pd.pivot_table(
+                    rec_ap,
+                    values="VAL_NUM",
+                    index="FECHA_RECIBO",
+                    columns="PLACA_ASIGNADA",
+                    aggfunc="sum",
+                    fill_value=0,
+                    margins=True,
+                    margins_name="TOTAL"
+                )
+                matriz.to_excel(writer, sheet_name="Matriz_Diaria")
+            else:
+                pd.DataFrame({"Info": ["Sin recibos aprobados en esta quincena"]}).to_excel(writer, sheet_name="Matriz_Diaria", index=False)
+        else:
+            pd.DataFrame({"Info": ["Sin recibos en esta quincena"]}).to_excel(writer, sheet_name="Matriz_Diaria", index=False)
+
+        # 4. Hoja Detalle de Recibos
+        cols_det = [c for c in ["ID_REGISTRO", "FECHA_RECIBO", "MENSAJERO", "PLACA_ASIGNADA", "PLACA_RECIBO", "N_FACTURA", "VALOR", "ESTADO_AUDITORIA", "ESTADO_PAGO"] if c in df_rec_q.columns]
+        if not df_rec_q.empty and cols_det:
+            df_det = df_rec_q[cols_det].copy()
+            if "VALOR" in df_det.columns:
+                df_det["VALOR"] = df_det["VALOR"].apply(a_numero)
+            df_det.to_excel(writer, sheet_name="Detalle_Recibos", index=False)
+        else:
+            pd.DataFrame({"Info": ["Sin recibos registrados en esta quincena"]}).to_excel(writer, sheet_name="Detalle_Recibos", index=False)
+
+        # Aplicar estilos corporativos SERGEM con openpyxl
+        from openpyxl.styles import Font, PatternFill, Alignment
+        wb = writer.book
+        fill_azul = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
+        fill_gris = PatternFill(start_color="E6E9EF", end_color="E6E9EF", fill_type="solid")
+        font_blanco = Font(bold=True, color="FFFFFF")
+        font_bold = Font(bold=True, color="1B365D")
+
+        # Estilo Resumen_Ejecutivo
+        ws_res = wb["Resumen_Ejecutivo"]
+        ws_res.column_dimensions["A"].width = 45
+        ws_res.column_dimensions["B"].width = 22
+        ws_res.column_dimensions["C"].width = 18
+        ws_res.column_dimensions["D"].width = 18
+        ws_res.column_dimensions["E"].width = 18
+
+        for r in [1, 5, 10, 16]:
+            for c in [1, 2]:
+                cell = ws_res.cell(row=r, column=c)
+                cell.fill = fill_azul
+                cell.font = font_blanco
+        for r in [6, 7, 8, 11, 12, 13, 14]:
+            ws_res.cell(row=r, column=2).number_format = "$#,##0"
+        ws_res.cell(row=19, column=2).number_format = "0.0%"
+        for c in range(1, 6):
+            cell = ws_res.cell(row=23, column=c)
+            cell.fill = fill_azul
+            cell.font = font_blanco
+        for r in range(24, ws_res.max_row + 1):
+            for c in range(2, 6):
+                ws_res.cell(row=r, column=c).number_format = "$#,##0"
+
+        # Estilo Liquidacion_Quincenal
+        ws_liq = wb["Liquidacion_Quincenal"]
+        for c in range(1, ws_liq.max_column + 1):
+            cell = ws_liq.cell(row=1, column=c)
+            cell.fill = fill_azul
+            cell.font = font_blanco
+            cell.alignment = Alignment(horizontal="center")
+        for r in range(2, ws_liq.max_row + 1):
+            for c in [4, 5, 6, 8, 9, 10, 11]:
+                if c <= ws_liq.max_column:
+                    ws_liq.cell(row=r, column=c).number_format = "$#,##0"
+            if ws_liq.max_column >= 7:
+                ws_liq.cell(row=r, column=7).number_format = "0.0%"
+
+        # Estilo Matriz_Diaria y Detalle_Recibos
+        for nombre_hoja in ["Matriz_Diaria", "Detalle_Recibos"]:
+            ws = wb[nombre_hoja]
+            for c in range(1, ws.max_column + 1):
+                cell = ws.cell(row=1, column=c)
+                cell.fill = fill_azul
+                cell.font = font_blanco
+            if nombre_hoja == "Matriz_Diaria":
+                for r in range(2, ws.max_row + 1):
+                    for c in range(2, ws.max_column + 1):
+                        ws.cell(row=r, column=c).number_format = "$#,##0"
+            elif "VALOR" in cols_det:
+                col_val = cols_det.index("VALOR") + 1
+                for r in range(2, ws.max_row + 1):
+                    ws.cell(row=r, column=col_val).number_format = "$#,##0"
+
+    return output.getvalue()
+
+# ==============================================================================
 # VISOR PRIVADO EN VENTANA EMERGENTE (CERO ACCESO A DRIVE)
 # ==============================================================================
 @st.dialog("Vista Previa del Soporte", width="large")
@@ -557,13 +706,31 @@ def mostrar_login():
 # ==============================================================================
 def render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log):
     quincenas = obtener_quincenas_disponibles(df_rec, df_con, df_saldos)
-    c_q, c_flota = st.columns([1.2, 1.2])
+    c_q, c_flota, c_exp = st.columns([1.2, 1.2, 1.2])
     q_sel = c_q.selectbox("📅 Quincena a analizar:", quincenas, key="dash_q")
     f_sel = c_flota.selectbox("🚐 Filtrar por flota:", ["TODAS", "CARRY VAN", "MOTO"], key="dash_f")
 
     df_liq = calcular_liquidacion_dinamica(q_sel, mensajeros, df_rec, df_con, df_saldos)
     if f_sel != "TODAS" and not df_liq.empty:
         df_liq = df_liq[df_liq["FLOTA"].astype(str).str.upper() == f_sel]
+
+    rec_q = df_rec[df_rec["QUINCENA"].astype(str).str.strip() == q_sel] if not df_rec.empty else pd.DataFrame()
+    if f_sel != "TODAS" and not df_liq.empty and not rec_q.empty:
+        placas_f = set(df_liq["PLACA"].astype(str).str.upper().str.strip())
+        rec_q = rec_q[rec_q["PLACA_ASIGNADA"].astype(str).str.upper().str.strip().isin(placas_f)]
+
+    with c_exp:
+        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+        excel_bytes = generar_informe_gerencial_excel(q_sel, df_liq, rec_q, df_log)
+        st.download_button(
+            "📊 Descargar Informe Gerencial (Excel)",
+            data=excel_bytes,
+            file_name=f"Informe_Gerencial_Parqueaderos_{q_sel}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            use_container_width=True,
+            key="btn_excel_dash"
+        )
 
     total_consig = int(df_liq["CONSIGNADO"].sum()) if not df_liq.empty else 0
     total_gasto = int(df_liq["PARQUEADERO"].sum()) if not df_liq.empty else 0
@@ -589,7 +756,6 @@ def render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log):
 
     st.markdown("<br>", unsafe_allow_html=True)
     st.markdown("**3. Control Operativo y Antifraude**")
-    rec_q = df_rec[df_rec["QUINCENA"].astype(str).str.strip() == q_sel] if not df_rec.empty else pd.DataFrame()
     tot_rec = len(rec_q)
     aprob = len(rec_q[rec_q["ESTADO_AUDITORIA"] == "APROBADO"]) if not rec_q.empty else 0
     tasa_aprob = (aprob / tot_rec * 100) if tot_rec > 0 else 100.0
@@ -640,43 +806,96 @@ def render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log):
         )
 
 # ==============================================================================
-# COMPONENTE REUTILIZABLE: LIQUIDACIÓN Y MATRIZ DIARIA (ADMIN Y GERENCIA)
+# COMPONENTE REUTILIZABLE: LIQUIDACIÓN Y MATRIZ DIARIA (CON FILTROS + EXCEL)
 # ==============================================================================
-def render_liquidacion_y_matriz(mensajeros, df_rec, df_con, df_saldos):
+def render_liquidacion_y_matriz(mensajeros, df_rec, df_con, df_saldos, df_log):
     quincenas = obtener_quincenas_disponibles(df_rec, df_con, df_saldos)
-    q_sel = st.selectbox("📅 Selecciona la Quincena a liquidar:", quincenas, key="liq_q_sel")
+
+    c_f1, c_f2, c_f3, c_f4 = st.columns([1.1, 1.0, 1.3, 1.8])
+    q_sel = c_f1.selectbox("📅 Quincena:", quincenas, key="liq_q_sel")
+    flota_sel = c_f2.selectbox("🚐 Flota:", ["TODAS", "CARRY VAN", "MOTO"], key="liq_flota_sel")
+    estado_sel = c_f3.selectbox(
+        "🏷️ Estado:",
+        ["TODOS", "SALDO A FAVOR", "SALDO EN CONTRA (PAGAR)", "A PAZ Y SALVO"],
+        key="liq_estado_sel"
+    )
 
     df_liq = calcular_liquidacion_dinamica(q_sel, mensajeros, df_rec, df_con, df_saldos)
+
+    opciones_mens = sorted(df_liq["MENSAJERO"].unique().tolist()) if not df_liq.empty else []
+    mens_sel = c_f4.multiselect("👤 Mensajero(s) (vacío = todos):", options=opciones_mens, key="liq_mens_sel")
+
+    solo_con_mov = st.checkbox(
+        "Mostrar solo mensajeros con movimientos o saldo en esta quincena",
+        value=False,
+        key="liq_solo_mov"
+    )
+
+    df_liq_f = df_liq.copy()
+    if not df_liq_f.empty:
+        if flota_sel != "TODAS":
+            df_liq_f = df_liq_f[df_liq_f["FLOTA"].astype(str).str.upper() == flota_sel]
+        if estado_sel != "TODOS":
+            df_liq_f = df_liq_f[df_liq_f["ESTADO"].astype(str).str.upper() == estado_sel]
+        if mens_sel:
+            df_liq_f = df_liq_f[df_liq_f["MENSAJERO"].isin(mens_sel)]
+        if solo_con_mov:
+            df_liq_f = df_liq_f[
+                (df_liq_f["CONSIGNADO"] != 0) |
+                (df_liq_f["PARQUEADERO"] != 0) |
+                (df_liq_f["SALDO_FAV_ANT"] != 0) |
+                (df_liq_f["SALDO_NEG_ANT"] != 0)
+            ]
+
+    placas_validas = set(df_liq_f["PLACA"].astype(str).str.upper().str.strip()) if not df_liq_f.empty else set()
+    rec_q_f = df_rec[df_rec["QUINCENA"].astype(str).str.strip() == q_sel].copy() if not df_rec.empty else pd.DataFrame()
+    if placas_validas and not rec_q_f.empty:
+        rec_q_f = rec_q_f[rec_q_f["PLACA_ASIGNADA"].astype(str).str.upper().str.strip().isin(placas_validas)]
 
     sub1, sub2 = st.tabs(["📑 Liquidación Quincenal", "🗓️ Matriz Diaria (Fechas × Mensajeros)"])
 
     with sub1:
-        if not df_liq.empty:
+        if not df_liq_f.empty:
             cols_mon = ["CONSIGNADO", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FAV_ANT", "DISPONIBLE", "SALDO_NEG_ANT", "SALDO_FINAL"]
             formato_cols = {c: "${:,.0f}" for c in cols_mon}
             formato_cols["%_LEGALIZADO"] = "{:.1f}%"
             styler = (
-                df_liq.style
+                df_liq_f.style
                 .format(formato_cols)
                 .map(estilo_semaforo, subset=["ESTADO"])
             )
+            st.caption(f"Mostrando **{len(df_liq_f)}** de **{len(df_liq)}** mensajeros.")
             st.dataframe(styler, use_container_width=True, height=520, hide_index=True)
 
-            csv = df_liq.to_csv(index=False).encode("utf-8-sig")
-            st.download_button(f"⬇️ Descargar Liquidación {q_sel} (CSV)", csv, f"liquidacion_{q_sel}.csv", "text/csv", type="primary")
+            b_csv, b_xls = st.columns(2)
+            csv = df_liq_f.to_csv(index=False).encode("utf-8-sig")
+            b_csv.download_button(
+                f"⬇️ Descargar Liquidación Filtrada {q_sel} (CSV)",
+                csv,
+                f"liquidacion_{q_sel}.csv",
+                "text/csv",
+                use_container_width=True
+            )
+            excel_bytes = generar_informe_gerencial_excel(q_sel, df_liq_f, rec_q_f, df_log)
+            b_xls.download_button(
+                f"📊 Descargar Informe Gerencial {q_sel} (Excel)",
+                data=excel_bytes,
+                file_name=f"Informe_Gerencial_Parqueaderos_{q_sel}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                use_container_width=True,
+                key="btn_excel_liq"
+            )
         else:
-            st.info("No hay datos de liquidación.")
+            st.info("No hay registros que coincidan con los filtros seleccionados.")
 
     with sub2:
-        if not df_rec.empty:
-            rec_q = df_rec[
-                (df_rec["QUINCENA"].astype(str).str.strip() == q_sel) &
-                (df_rec["ESTADO_AUDITORIA"].astype(str).str.upper() == "APROBADO")
-            ].copy()
-            if not rec_q.empty:
-                rec_q["VAL_NUM"] = rec_q["VALOR"].apply(a_numero)
+        if not rec_q_f.empty:
+            rec_ap = rec_q_f[rec_q_f["ESTADO_AUDITORIA"].astype(str).str.upper() == "APROBADO"].copy()
+            if not rec_ap.empty:
+                rec_ap["VAL_NUM"] = rec_ap["VALOR"].apply(a_numero)
                 matriz = pd.pivot_table(
-                    rec_q,
+                    rec_ap,
                     values="VAL_NUM",
                     index="FECHA_RECIBO",
                     columns="PLACA_ASIGNADA",
@@ -687,11 +906,16 @@ def render_liquidacion_y_matriz(mensajeros, df_rec, df_con, df_saldos):
                 )
                 st.dataframe(matriz.style.format("${:,.0f}"), use_container_width=True)
                 csv_m = matriz.to_csv().encode("utf-8-sig")
-                st.download_button(f"⬇️ Descargar Matriz Diaria {q_sel} (CSV)", csv_m, f"matriz_diaria_{q_sel}.csv", "text/csv")
+                st.download_button(
+                    f"⬇️ Descargar Matriz Diaria {q_sel} (CSV)",
+                    csv_m,
+                    f"matriz_diaria_{q_sel}.csv",
+                    "text/csv"
+                )
             else:
-                st.info(f"No hay recibos aprobados en la quincena {q_sel} para construir la matriz diaria.")
+                st.info(f"No hay recibos aprobados en {q_sel} para los filtros seleccionados.")
         else:
-            st.info("Aún no hay recibos registrados.")
+            st.info("Aún no hay recibos registrados para los filtros seleccionados.")
 
 # ==============================================================================
 # VISTA MENSAJERO
@@ -943,7 +1167,7 @@ def vista_gerencia(user):
         render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log)
 
     with t_liq:
-        render_liquidacion_y_matriz(mensajeros, df_rec, df_con, df_saldos)
+        render_liquidacion_y_matriz(mensajeros, df_rec, df_con, df_saldos, df_log)
 
     with t_rec:
         if df_rec.empty:
@@ -988,7 +1212,6 @@ def vista_admin(user):
     barra_metricas_en_vivo()
     st.markdown("<br>", unsafe_allow_html=True)
 
-    # Aviso persistente de WhatsApp en la parte superior
     if st.session_state.ultimo_whatsapp:
         wa = st.session_state.ultimo_whatsapp
         with st.container(border=True):
@@ -1026,7 +1249,7 @@ def vista_admin(user):
         render_dashboard_ejecutivo(mensajeros, df_rec, df_con, df_saldos, df_log)
 
     # --------------------------------------------------------------------------
-    # TAB 2: PROCESAR PAGOS (CONCILIACIÓN + VISTA PREVIA DE RECIBOS A CRUZAR)
+    # TAB 2: PROCESAR PAGOS
     # --------------------------------------------------------------------------
     with t_pagos:
         if st.button("🔄 Cruzar Anticipos Pendientes Ahora", use_container_width=True):
@@ -1245,7 +1468,7 @@ def vista_admin(user):
                                 st.rerun()
 
     # --------------------------------------------------------------------------
-    # TAB 3: RECIBOS EN LA NUBE (AUDITORÍA + CONCILIACIÓN AL APROBAR)
+    # TAB 3: RECIBOS EN LA NUBE
     # --------------------------------------------------------------------------
     with t_recibos:
         if df_rec.empty:
@@ -1301,7 +1524,7 @@ def vista_admin(user):
     # TAB 4: LIQUIDACIÓN Y MATRIZ DIARIA
     # --------------------------------------------------------------------------
     with t_liq:
-        render_liquidacion_y_matriz(mensajeros, df_rec, df_con, df_saldos)
+        render_liquidacion_y_matriz(mensajeros, df_rec, df_con, df_saldos, df_log)
 
     # --------------------------------------------------------------------------
     # TAB 5: TRAZABILIDAD
