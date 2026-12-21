@@ -590,8 +590,12 @@ def mostrar_soporte_privado(file_id, titulo="Soporte"):
     mime = res.get("mime_type", "image/jpeg")
     nombre = res.get("nombre", "soporte")
 
-    if "pdf" in mime.lower():
-        st.info("Este soporte es un documento PDF.")
+    if "pdf" in mime.lower() or str(nombre).lower().endswith(".pdf"):
+        preview_png = renderizar_pdf_preview(raw_bytes)
+        if preview_png:
+            st.image(preview_png, caption=f"Vista previa PDF: {nombre}", use_container_width=True)
+        else:
+            st.info("Este soporte es un documento PDF (instala `pypdfium2` en requirements.txt para previsualizarlo aquí sin descargar).")
         st.download_button("⬇️ Descargar PDF", raw_bytes, file_name=nombre, mime="application/pdf", type="primary")
     else:
         st.image(raw_bytes, use_container_width=True)
@@ -614,18 +618,254 @@ def limpiar_valor_cop(texto_num):
     solo_digitos = re.sub(r"\D", "", sin_dec)
     return int(solo_digitos) if solo_digitos.isdigit() else 0
 
+def normalizar_num_factura(val):
+    """Normaliza el número de factura (ej. 'VIK-55499' -> 'VIK55499') para evitar duplicados."""
+    return re.sub(r"[\s\-_]+", "", str(val or "").strip().upper())
+
 def extraer_placa_de_texto(texto):
+    # 1. Etiqueta explícita 'PLACA' con formato colombiano (3 letras + 2 dígitos + 1 alfanumérico)
+    m_placa_estricta = re.search(
+        r"\bPlaca\s*[:;\.\-\s]*([A-Z]{3}\s?\d{2}[A-Z0-9])\b",
+        texto,
+        re.IGNORECASE
+    )
+    if m_placa_estricta:
+        return re.sub(r"\s+", "", m_placa_estricta.group(1)).upper()
+    # 2. Etiqueta 'Placa / Prepago' (tolerante a OCR en tirillas térmicas)
     m_ctx = re.search(
-        r"(?:Placa|Prepago|repago)\s*[:;\.\-\s]*([A-Z0-9]{3}\s?[A-Z0-9]{3})",
+        r"(?:Placa|Prepago|repago)\s*[:;\.\-]+\s*([A-Z0-9]{3}\s?[A-Z0-9]{3})\b",
         texto,
         re.IGNORECASE
     )
     if m_ctx:
-        return re.sub(r"\s+", "", m_ctx.group(1)).upper()
+        cand = re.sub(r"\s+", "", m_ctx.group(1)).upper()
+        if cand not in {"PLACA", "PREPAG"}:
+            return cand
+    # 3. Patrón general de placa colombiana (AAA123 o AAA12B)
     m_gen = re.search(r"\b([A-Z]{3}\s?\d{3}|[A-Z]{3}\s?\d{2}[A-Z])\b", texto.upper())
     if m_gen:
         return re.sub(r"\s+", "", m_gen.group(1))
     return ""
+
+@st.cache_data(ttl=600, show_spinner=False)
+def renderizar_pdf_preview(pdf_bytes, scale=1.5):
+    """Renderiza la primera página de un PDF a PNG usando pypdfium2 si está instalado."""
+    try:
+        import pypdfium2 as pdfium
+        pdf = pdfium.PdfDocument(pdf_bytes)
+        if len(pdf) == 0:
+            return None
+        bitmap = pdf[0].render(scale=scale)
+        pil_img = bitmap.to_pil()
+        buf = io.BytesIO()
+        pil_img.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:
+        return None
+
+def _parsear_texto_factura_pdf(texto, resultado):
+    """Extrae campos clave desde el texto de una Factura Electrónica PDF colombiana."""
+    if not texto or not texto.strip():
+        return resultado
+
+    # 1. CUFE y URL DIAN (documentkey)
+    m_cufe = re.search(r"CUFE\s*[:\-]?\s*([a-fA-F0-9\s]{64,110})", texto, re.IGNORECASE)
+    if m_cufe:
+        cand = re.sub(r"\s+", "", m_cufe.group(1))
+        m_hex = re.match(r"([a-fA-F0-9]{64,96})", cand)
+        if m_hex:
+            resultado["cufe"] = m_hex.group(1).lower()
+
+    if not resultado["cufe"]:
+        m_dk = re.search(r"documentkey\s*=\s*([a-fA-F0-9\s]{64,110})", texto, re.IGNORECASE)
+        if m_dk:
+            cand = re.sub(r"\s+", "", m_dk.group(1))
+            m_hex = re.match(r"([a-fA-F0-9]{64,96})", cand)
+            if m_hex:
+                resultado["cufe"] = m_hex.group(1).lower()
+
+    # 2. Número de factura (ignora rangos de resolución tipo 'DEL VIK-1 AL VIK-500000')
+    if not resultado["n_factura"]:
+        patrones_fac = [
+            r"Factura\s+Electr[óo]nica\s+de\s+Venta\s*(?:No\.?|N°|#)?\s*[:\-]?\s*([A-Z]{2,5}[-\s]?\d{3,10})\b",
+            r"Factura\s+(?:de\s+Venta|No\.?|N°|#)\s*[:\-]?\s*([A-Z]{2,5}[-\s]?\d{3,10})\b",
+            r"\b(VI[DKV][-\s]?\d{4,10})\b",
+        ]
+        for pat in patrones_fac:
+            m_fac = re.search(pat, texto, re.IGNORECASE)
+            if m_fac:
+                resultado["n_factura"] = normalizar_num_factura(m_fac.group(1))
+                break
+
+    # 3. Placa del vehículo
+    if not resultado["placa_recibo"]:
+        resultado["placa_recibo"] = extraer_placa_de_texto(texto)
+
+    # 4. Fecha de venta / expedición (evita fechas DESDE/HASTA de la resolución DIAN)
+    patrones_fecha = [
+        r"(?:Venta|Expedici[óo]n|Fecha\s+de\s+(?:emisi[óo]n|expedici[óo]n|factura)|FecFac)\s*[:\-]\s*(\d{4}-\d{2}-\d{2})",
+        r"(?:Venta|Expedici[óo]n|Fecha\s+de\s+(?:emisi[óo]n|expedici[óo]n|factura))\s*[:\-]\s*(\d{2})[/\-](\d{2})[/\-](\d{4})",
+    ]
+    fecha_encontrada = ""
+    for pat in patrones_fecha:
+        m_f = re.search(pat, texto, re.IGNORECASE)
+        if m_f:
+            if len(m_f.groups()) == 1:
+                fecha_encontrada = m_f.group(1)
+            else:
+                fecha_encontrada = f"{m_f.group(3)}-{m_f.group(2)}-{m_f.group(1)}"
+            break
+
+    # Fallback para pypdf en modo plano donde 'Venta:' y las fechas se apilan en bloques separados
+    if not fecha_encontrada:
+        m_bloque_f = re.search(
+            r"Venta\s*:[\s\S]{0,160}?(\d{4}-\d{2}-\d{2})",
+            texto,
+            re.IGNORECASE
+        )
+        if m_bloque_f:
+            fecha_encontrada = m_bloque_f.group(1)
+
+    if not fecha_encontrada:
+        # Cualquier fecha YYYY-MM-DD que no esté precedida por DESDE:/HASTA:
+        for m_all in re.finditer(r"(\d{4}-\d{2}-\d{2})", texto):
+            ctx_prev = texto[max(0, m_all.start() - 12):m_all.start()].upper()
+            if "DESDE" not in ctx_prev and "HASTA" not in ctx_prev:
+                fecha_encontrada = m_all.group(1)
+                break
+
+    if fecha_encontrada:
+        resultado["fecha_recibo"] = fecha_encontrada
+
+    # 5. Valor total a pagar
+    if resultado["valor"] == 0:
+        # Modo horizontal (pypdf layout / pdfplumber): 'Total:  21.000,00'
+        m_tot_linea = re.search(
+            r"(?<!Sub)(?<!Items\s)\bTotal\s*(?:a\s+pagar|factura|general)?\s*[:]\s*\$?\s*([\d\.]+,\d{2}|[\d,]+\.\d{2}|\d[\d\.,]*)",
+            texto,
+            re.IGNORECASE
+        )
+        if m_tot_linea:
+            val_cand = limpiar_valor_cop(m_tot_linea.group(1))
+            if val_cand >= 100:
+                resultado["valor"] = val_cand
+
+    if resultado["valor"] == 0:
+        # Fallback para pypdf en modo plano donde Subtotal / IVA / Total están antes de sus montos
+        m_bloque_t = re.search(
+            r"Subtotal\s*[\r\n]+[\s\S]{0,120}?Total\s*:[\s\S]{0,80}?([\d\.]+,\d{2})\s*[\r\n]+\s*([\d\.]+,\d{2})\s*[\r\n]+\s*([\d\.]+,\d{2})",
+            texto,
+            re.IGNORECASE
+        )
+        if m_bloque_t:
+            v_sub = limpiar_valor_cop(m_bloque_t.group(1))
+            v_iva = limpiar_valor_cop(m_bloque_t.group(2))
+            v_tot = limpiar_valor_cop(m_bloque_t.group(3))
+            if v_tot >= max(v_sub, v_iva) and v_tot >= 100:
+                resultado["valor"] = v_tot
+
+    if resultado["valor"] == 0:
+        m_tot_gen = re.search(
+            r"\b(?:TOTAL\s+A\s+PAGAR|TOTAL\s+FACTURA|VALOR\s+TOTAL)\s*[:\s]*\$?\s*([\d\.,]+)",
+            texto,
+            re.IGNORECASE
+        )
+        if m_tot_gen:
+            resultado["valor"] = limpiar_valor_cop(m_tot_gen.group(1))
+
+    return resultado
+
+@st.cache_data(ttl=600, show_spinner=False)
+def analizar_recibo_pdf(pdf_bytes):
+    """Lee Facturas Electrónicas en PDF (texto nativo, QR incrustado y fallback OCR)."""
+    resultado = {
+        "n_factura": "",
+        "fecha_recibo": hoy_colombia().strftime("%Y-%m-%d"),
+        "valor": 0,
+        "cufe": "",
+        "placa_recibo": "",
+        "qr_detectado": False,
+        "calidad_ok": False,
+        "es_pdf": True,
+        "fuente_lectura": "PDF",
+        "dependencia_faltante": False,
+    }
+
+    textos_extraidos = []
+    algun_lector_ok = False
+
+    # 1. Intentar con pypdf (prioriza extraction_mode="layout" para conservar columnas)
+    try:
+        import pypdf
+        algun_lector_ok = True
+        reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        for page in reader.pages[:2]:
+            try:
+                t_lay = page.extract_text(extraction_mode="layout") or ""
+                if t_lay.strip():
+                    textos_extraidos.append(t_lay)
+            except TypeError:
+                pass
+            t_pln = page.extract_text() or ""
+            if t_pln.strip():
+                textos_extraidos.append(t_pln)
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    # 2. Intentar con pdfplumber si no hubo texto o pypdf no está instalado
+    if not textos_extraidos:
+        try:
+            import pdfplumber
+            algun_lector_ok = True
+            with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+                for page in pdf.pages[:2]:
+                    t_pl = page.extract_text() or ""
+                    if t_pl.strip():
+                        textos_extraidos.append(t_pl)
+        except ImportError:
+            pass
+        except Exception:
+            pass
+
+    for txt in textos_extraidos:
+        resultado = _parsear_texto_factura_pdf(txt, resultado)
+        if resultado["n_factura"] and resultado["valor"] > 0 and resultado["placa_recibo"] and resultado["cufe"]:
+            break
+
+    # 3. Renderizar página 1 si pypdfium2 está disponible: decodifica QR y hace OCR si PDF es escaneado
+    if (not resultado["cufe"]) or (not resultado["n_factura"]) or (resultado["valor"] == 0) or (not resultado["placa_recibo"]):
+        preview_png = renderizar_pdf_preview(pdf_bytes, scale=2.0)
+        if preview_png:
+            algun_lector_ok = True
+            datos_img = analizar_recibo(preview_png)
+            if datos_img.get("qr_detectado"):
+                resultado["qr_detectado"] = True
+            if not resultado["n_factura"] and datos_img.get("n_factura"):
+                resultado["n_factura"] = normalizar_num_factura(datos_img["n_factura"])
+            if not resultado["cufe"] and datos_img.get("cufe"):
+                resultado["cufe"] = datos_img["cufe"]
+            if resultado["valor"] == 0 and datos_img.get("valor", 0) > 0:
+                resultado["valor"] = datos_img["valor"]
+            if not resultado["placa_recibo"] and datos_img.get("placa_recibo"):
+                resultado["placa_recibo"] = datos_img["placa_recibo"]
+            if datos_img.get("fecha_recibo") and not textos_extraidos:
+                resultado["fecha_recibo"] = datos_img["fecha_recibo"]
+
+    resultado["dependencia_faltante"] = (not algun_lector_ok)
+
+    if resultado["cufe"] and resultado["valor"] > 0 and resultado["n_factura"]:
+        resultado["fuente_lectura"] = "PDF + CUFE DIAN"
+        resultado["calidad_ok"] = True
+    elif resultado["qr_detectado"] and resultado["valor"] > 0:
+        resultado["fuente_lectura"] = "PDF + QR DIAN"
+        resultado["calidad_ok"] = True
+    elif resultado["valor"] >= 1000 and (resultado["placa_recibo"] or resultado["n_factura"]):
+        resultado["fuente_lectura"] = "PDF (texto/OCR)"
+        resultado["calidad_ok"] = True
+
+    return resultado
 
 @st.cache_data(ttl=600, show_spinner=False)
 def analizar_recibo(image_bytes):
@@ -847,7 +1087,7 @@ def dialogo_confirmar_recibo(info, img_bytes, user, mensajero_destino=None, es_c
         f"- **Factura / Recibo:** `{info['fac_limpia']}`\n"
         f"- **Placa asignada:** `{info['placa_asig']}` | **Placa leída:** `{info['placa_leida']}`\n"
         f"- **Valor:** **${info['valor']:,.0f}**\n"
-        f"- **QR DIAN detectado:** `{'SÍ' if info['qr_detectado'] else 'NO'}`\n"
+        f"- **Validación DIAN:** `{'QR DIAN' if info['qr_detectado'] else ('CUFE PDF' if info.get('cufe_limpio') else 'NO (manual/OCR)')}`\n"
         f"- **Estado auditoría:** `{info['estado_aud']}`"
     )
     st.markdown(detalle_md)
@@ -878,10 +1118,11 @@ def dialogo_confirmar_recibo(info, img_bytes, user, mensajero_destino=None, es_c
                     ("CUFE" in df_rec.columns) and
                     (cufe_limpio in df_rec["CUFE"].astype(str).str.strip().values)
                 )
+                fac_norm = normalizar_num_factura(fac_limpia)
                 dup_fac = (
                     (not df_rec.empty) and
                     ("N_FACTURA" in df_rec.columns) and
-                    (fac_limpia in df_rec["N_FACTURA"].astype(str).str.strip().str.upper().values)
+                    (fac_norm in df_rec["N_FACTURA"].apply(normalizar_num_factura).values)
                 )
 
                 if dup_cufe or dup_fac:
@@ -1086,6 +1327,7 @@ for key_def, val_def in [
     ("msg_exito_recibo_admin", None),
     ("msg_auditoria", None),
     ("msg_cruce_pagos", None),
+    ("ultimo_id_tabla_rec", None),
     ("ultimo_mensajero_recibo_admin", None),
     ("ultimo_whatsapp", None),
     ("ultimo_recibo_visto", None),
@@ -1381,34 +1623,81 @@ def vista_mensajero(user):
             st.success(st.session_state.msg_exito_recibo)
             st.session_state.msg_exito_recibo = None
 
-        st.info("Toma una foto clara y recta de la tirilla asegurándote de que el código QR y la placa sean visibles.")
-        modo = st.radio("¿Cómo deseas cargar el recibo?", ["Subir desde galería", "Tomar foto con cámara"], horizontal=True)
+        st.info("Toma una foto clara y recta de la tirilla (QR y placa visibles) o sube la **Factura Electrónica en PDF** si la máquina no entregó recibo.")
+        modo = st.radio("¿Cómo deseas cargar el recibo?", ["Subir archivo (foto o factura PDF)", "Tomar foto con cámara"], horizontal=True)
 
         ukey = f"uploader_{st.session_state.upload_key}"
         archivo = (
-            st.file_uploader("Selecciona la foto del recibo", type=["jpg", "jpeg", "png"], key=ukey)
-            if modo == "Subir desde galería"
+            st.file_uploader("Selecciona la foto del recibo o factura electrónica (PDF)", type=["jpg", "jpeg", "png", "webp", "pdf"], key=ukey)
+            if modo == "Subir archivo (foto o factura PDF)"
             else st.camera_input("Toma la foto del recibo", key=ukey)
         )
 
         if archivo is not None:
             img_bytes = archivo.getvalue()
+            nombre_up = getattr(archivo, "name", "recibo.jpg") or "recibo.jpg"
+            ext_up = nombre_up.rsplit(".", 1)[-1].lower() if "." in nombre_up else "jpg"
+            es_pdf_up = (ext_up == "pdf")
+            mime_map_up = {
+                "pdf": "application/pdf",
+                "png": "image/png",
+                "webp": "image/webp",
+                "jpg": "image/jpeg",
+                "jpeg": "image/jpeg",
+            }
+            mime_up = mime_map_up.get(ext_up, "image/jpeg")
+
             col_img, col_data = st.columns([1, 1.2])
 
             with col_img:
-                st.image(img_bytes, caption="Vista previa del recibo", use_container_width=True)
+                if es_pdf_up:
+                    prev_png = renderizar_pdf_preview(img_bytes)
+                    if prev_png:
+                        st.image(prev_png, caption=f"Vista previa factura PDF ({nombre_up})", use_container_width=True)
+                    else:
+                        st.info(f"📄 Factura PDF cargada: **{nombre_up}**")
+                else:
+                    st.image(img_bytes, caption="Vista previa del recibo", use_container_width=True)
 
             with col_data:
-                with st.spinner("Analizando QR DIAN y extrayendo datos..."):
-                    datos = analizar_recibo(img_bytes)
-
-                if not datos["calidad_ok"]:
-                    st.error("La foto está borrosa o incompleta. No se pudo leer el QR ni los datos mínimos. Por favor tómala de nuevo con mejor luz.")
+                if es_pdf_up:
+                    with st.spinner("Leyendo factura electrónica PDF y validando CUFE DIAN..."):
+                        try:
+                            datos = analizar_recibo_pdf(img_bytes)
+                        except Exception:
+                            datos = {
+                                "n_factura": "",
+                                "fecha_recibo": hoy_colombia().strftime("%Y-%m-%d"),
+                                "valor": 0,
+                                "cufe": "",
+                                "placa_recibo": "",
+                                "qr_detectado": False,
+                                "calidad_ok": False,
+                                "es_pdf": True,
+                                "fuente_lectura": "PDF",
+                                "dependencia_faltante": False,
+                            }
                 else:
+                    with st.spinner("Analizando QR DIAN y extrayendo datos..."):
+                        datos = analizar_recibo(img_bytes)
+
+                if es_pdf_up and datos.get("dependencia_faltante"):
+                    st.error("El servidor aún no tiene instalado el lector de PDF (`pypdf`). Contacta al administrador o sube una captura clara de la factura.")
+                elif not datos["calidad_ok"]:
+                    if es_pdf_up:
+                        st.error("No se pudieron detectar los datos mínimos en este PDF (factura, valor o placa). Asegúrate de subir el PDF original de la factura electrónica.")
+                    else:
+                        st.error("La foto está borrosa o incompleta. No se pudo leer el QR ni los datos mínimos. Por favor tómala de nuevo con mejor luz.")
+                else:
+                    tiene_cufe = bool(str(datos.get("cufe", "")).strip())
+                    validado_dian = bool(datos.get("qr_detectado") or (es_pdf_up and tiene_cufe))
+
                     if datos["qr_detectado"]:
                         st.success("Código QR DIAN leído correctamente.")
+                    elif es_pdf_up and tiene_cufe:
+                        st.success("✅ Factura Electrónica PDF leída y validada con CUFE DIAN.")
                     else:
-                        st.warning("No se detectó QR, pero se extrajeron datos por OCR. Verifica los campos.")
+                        st.warning("No se detectó QR ni CUFE DIAN, pero se extrajeron datos. Verifica los campos.")
 
                     placa_asig = str(user["PLACA_ASIGNADA"]).upper().strip()
                     if datos["placa_recibo"] and datos["placa_recibo"] != placa_asig:
@@ -1417,8 +1706,13 @@ def vista_mensajero(user):
                             "El registro quedará marcado para revisión."
                         )
 
+                    try:
+                        fecha_def_m = datetime.strptime(datos["fecha_recibo"], "%Y-%m-%d").date()
+                    except Exception:
+                        fecha_def_m = hoy_colombia()
+
                     with st.form(f"confirmar_recibo_{st.session_state.upload_key}"):
-                        f_recibo = st.date_input("Fecha del recibo", value=datetime.strptime(datos["fecha_recibo"], "%Y-%m-%d").date())
+                        f_recibo = st.date_input("Fecha del recibo", value=fecha_def_m)
                         n_fac = st.text_input("Número de Factura / Recibo", value=datos["n_factura"])
                         placa_leida = st.text_input("Placa detectada en el recibo", value=datos["placa_recibo"]).upper().strip()
                         valor = st.number_input("Valor Total ($ COP)", min_value=0, step=500, value=int(datos["valor"]))
@@ -1426,18 +1720,29 @@ def vista_mensajero(user):
                         enviar = st.form_submit_button("Registrar Recibo", type="primary", use_container_width=True)
 
                         if enviar:
-                            if valor <= 0 or not n_fac or not placa_leida:
+                            if valor <= 0 or not str(n_fac).strip() or not placa_leida:
                                 st.error("Verifica que el valor sea mayor a 0 y que el número de factura y la placa no estén vacíos.")
                             else:
-                                fac_limpia = str(n_fac).strip().upper()
+                                fac_limpia = normalizar_num_factura(n_fac)
                                 motivos_rev = []
                                 if placa_leida != placa_asig:
                                     motivos_rev.append(f"Placa recibo ({placa_leida}) distinta a asignada ({placa_asig})")
-                                if not datos["qr_detectado"]:
-                                    motivos_rev.append("Sin código QR DIAN (extraído por OCR)")
+                                if not validado_dian:
+                                    motivos_rev.append(
+                                        "Factura PDF sin CUFE/QR DIAN" if es_pdf_up else "Sin código QR DIAN (extraído por OCR)"
+                                    )
 
                                 estado_aud = "REVISION MANUAL" if motivos_rev else "APROBADO"
-                                obs_final = (". ".join(motivos_rev) + ". " + obs).strip() if motivos_rev else obs
+                                partes_obs = []
+                                if es_pdf_up and not motivos_rev:
+                                    partes_obs.append("[Factura Electrónica PDF | CUFE DIAN]")
+                                elif es_pdf_up:
+                                    partes_obs.append("[Factura Electrónica PDF]")
+                                if motivos_rev:
+                                    partes_obs.append(". ".join(motivos_rev) + ".")
+                                if str(obs).strip():
+                                    partes_obs.append(str(obs).strip())
+                                obs_final = " ".join(partes_obs).strip()
 
                                 dialogo_confirmar_recibo(
                                     {
@@ -1450,7 +1755,9 @@ def vista_mensajero(user):
                                         "qr_detectado": bool(datos["qr_detectado"]),
                                         "motivos_rev": motivos_rev,
                                         "estado_aud": estado_aud,
-                                        "obs": obs_final
+                                        "obs": obs_final,
+                                        "ext": ext_up,
+                                        "mime_type": mime_up,
                                     },
                                     img_bytes,
                                     user
@@ -1955,7 +2262,11 @@ def vista_admin(user):
                 col_img_adm, col_form_adm = st.columns([1, 1.3])
                 with col_img_adm:
                     if es_pdf_adm:
-                        st.info(f"📄 Documento PDF cargado: **{nombre_orig_adm}**")
+                        prev_png_adm = renderizar_pdf_preview(img_bytes_adm)
+                        if prev_png_adm:
+                            st.image(prev_png_adm, caption=f"Vista previa PDF ({nombre_orig_adm})", use_container_width=True)
+                        else:
+                            st.info(f"📄 Documento PDF cargado: **{nombre_orig_adm}**")
                     else:
                         st.image(img_bytes_adm, caption=f"Vista previa ({nombre_orig_adm})", use_container_width=True)
 
@@ -1969,21 +2280,30 @@ def vista_admin(user):
                         "qr_detectado": False,
                         "calidad_ok": False
                     }
-                    if not es_pdf_adm:
+                    if es_pdf_adm:
+                        with st.spinner("Leyendo factura electrónica PDF y extrayendo datos..."):
+                            try:
+                                datos_adm = analizar_recibo_pdf(img_bytes_adm)
+                            except Exception:
+                                st.warning("⚠️ No se pudo ejecutar la lectura automática en este PDF. Ingresa los datos manualmente.")
+                    else:
                         with st.spinner("Analizando QR DIAN y extrayendo datos..."):
                             try:
                                 datos_adm = analizar_recibo(img_bytes_adm)
                             except Exception:
                                 st.warning("⚠️ No se pudo ejecutar la lectura automática en esta imagen. Ingresa los datos manualmente.")
 
-                    if es_pdf_adm:
-                        st.info("📄 PDF cargado: ingresa y verifica los datos del recibo manualmente.")
+                    tiene_cufe_adm = bool(str(datos_adm.get("cufe", "")).strip())
+                    if es_pdf_adm and datos_adm.get("dependencia_faltante"):
+                        st.warning("📄 PDF cargado: instala `pypdf` en `requirements.txt` para lectura automática. Mientras tanto ingresa los datos manualmente.")
                     elif datos_adm["qr_detectado"]:
                         st.success("✅ Código QR DIAN leído correctamente.")
+                    elif es_pdf_adm and tiene_cufe_adm and datos_adm["calidad_ok"]:
+                        st.success("✅ Factura Electrónica PDF leída y validada con CUFE DIAN.")
                     elif datos_adm["calidad_ok"]:
-                        st.warning("⚠️ No se detectó QR, pero se extrajeron datos por OCR. Verifica los campos.")
+                        st.warning("⚠️ No se detectó QR/CUFE, pero se extrajeron datos automáticamente. Verifica los campos.")
                     else:
-                        st.warning("⚠️ No se pudo leer el QR ni extraer todos los datos automáticamente. Puedes digitarlos manualmente.")
+                        st.warning("⚠️ No se pudo extraer toda la información automáticamente. Puedes digitar o corregir los campos manualmente.")
 
                     if datos_adm["placa_recibo"] and datos_adm["placa_recibo"] != placa_asig_rec:
                         st.warning(
@@ -1998,7 +2318,8 @@ def vista_admin(user):
 
                     motivos_base = []
                     if es_pdf_adm:
-                        motivos_base.append("Soporte PDF (sin lectura QR automática)")
+                        if not datos_adm["qr_detectado"] and not tiene_cufe_adm:
+                            motivos_base.append("Soporte PDF (sin CUFE/QR DIAN detectado)")
                     elif not datos_adm["qr_detectado"]:
                         motivos_base.append("Sin código QR DIAN (carga manual admin)")
 
@@ -2047,7 +2368,7 @@ def vista_admin(user):
                             if val_adm <= 0 or not str(n_fac_adm).strip() or not placa_leida_adm:
                                 st.error("Verifica que el valor sea mayor a 0 y que el número de factura y la placa no estén vacíos.")
                             else:
-                                fac_limpia_adm = str(n_fac_adm).strip().upper()
+                                fac_limpia_adm = normalizar_num_factura(n_fac_adm)
                                 motivos_rev_adm = list(motivos_base)
                                 if placa_leida_adm != placa_asig_rec:
                                     motivos_rev_adm.append(f"Placa recibo ({placa_leida_adm}) distinta a asignada ({placa_asig_rec})")
@@ -2100,22 +2421,120 @@ def vista_admin(user):
         if df_rec.empty:
             st.info("No hay recibos registrados todavía.")
         else:
-            c_f1, c_f2 = st.columns(2)
-            filtro_aud = c_f1.selectbox("Filtrar por auditoría:", ["TODOS", "REVISION MANUAL", "APROBADO", "RECHAZADO"])
-            filtro_pago = c_f2.selectbox("Filtrar por pago:", ["TODOS", "PENDIENTE", "PAGADO"])
+            # Conteos por mensajero sobre el total para mostrarlos en el desplegable
+            conteos_mens = (
+                df_rec["MENSAJERO"].astype(str).str.strip().value_counts().to_dict()
+                if "MENSAJERO" in df_rec.columns else {}
+            )
+            lista_mens_filtro = ["TODOS"] + sorted(k for k in conteos_mens.keys() if k)
+
+            c_f0, c_f1, c_f2 = st.columns([1.5, 1, 1])
+            filtro_mens = c_f0.selectbox(
+                "Filtrar por mensajero:",
+                options=lista_mens_filtro,
+                format_func=lambda m: f"TODOS ({len(df_rec)})" if m == "TODOS" else f"{m} ({conteos_mens.get(m, 0)})",
+                key="adm_filtro_mens"
+            )
+            filtro_aud = c_f1.selectbox(
+                "Filtrar por auditoría:",
+                ["TODOS", "REVISION MANUAL", "APROBADO", "RECHAZADO"],
+                key="adm_filtro_aud"
+            )
+            filtro_pago = c_f2.selectbox(
+                "Filtrar por pago:",
+                ["TODOS", "PENDIENTE", "PAGADO"],
+                key="adm_filtro_pago"
+            )
 
             df_show = df_rec.copy()
+            if filtro_mens != "TODOS" and "MENSAJERO" in df_show.columns:
+                df_show = df_show[df_show["MENSAJERO"].astype(str).str.strip() == filtro_mens]
             if filtro_aud != "TODOS":
-                df_show = df_show[df_show["ESTADO_AUDITORIA"] == filtro_aud]
+                df_show = df_show[df_show["ESTADO_AUDITORIA"].astype(str).str.upper().str.strip() == filtro_aud]
             if filtro_pago != "TODOS" and "ESTADO_PAGO" in df_show.columns:
-                df_show = df_show[df_show["ESTADO_PAGO"].replace("", "PENDIENTE") == filtro_pago]
+                df_show = df_show[df_show["ESTADO_PAGO"].replace("", "PENDIENTE").astype(str).str.upper().str.strip() == filtro_pago]
+
+            df_show = df_show.reset_index(drop=True)
+
+            # Resumen compacto en una sola línea (sin tarjetas redundantes)
+            tot_mostrados = len(df_show)
+            val_mostrados = int(df_show["VALOR"].apply(a_numero).sum()) if (not df_show.empty and "VALOR" in df_show.columns) else 0
+            cant_aprob = int((df_show["ESTADO_AUDITORIA"].astype(str).str.upper().str.strip() == "APROBADO").sum()) if (not df_show.empty and "ESTADO_AUDITORIA" in df_show.columns) else 0
+            cant_rev = int((df_show["ESTADO_AUDITORIA"].astype(str).str.upper().str.strip() == "REVISION MANUAL").sum()) if (not df_show.empty and "ESTADO_AUDITORIA" in df_show.columns) else 0
+            cant_rech = int((df_show["ESTADO_AUDITORIA"].astype(str).str.upper().str.strip() == "RECHAZADO").sum()) if (not df_show.empty and "ESTADO_AUDITORIA" in df_show.columns) else 0
+            cant_pend_p = int((df_show["ESTADO_PAGO"].replace("", "PENDIENTE").astype(str).str.upper().str.strip() != "PAGADO").sum()) if (not df_show.empty and "ESTADO_PAGO" in df_show.columns) else 0
+
+            st.caption(
+                f"Mostrando **{tot_mostrados}** de **{len(df_rec)}** recibo(s)  ·  "
+                f"Total: **${val_mostrados:,.0f}**  |  "
+                f"Aprobados: **{cant_aprob}**  ·  "
+                f"Revisión Manual: **{cant_rev}**  ·  "
+                f"Rechazados: **{cant_rech}**  ·  "
+                f"Pendientes pago: **{cant_pend_p}**"
+            )
 
             cols_rec = [c for c in [
                 "ID_REGISTRO", "FECHA_RECIBO", "MENSAJERO", "PLACA_ASIGNADA", "PLACA_RECIBO",
                 "N_FACTURA", "VALOR", "ESTADO_AUDITORIA", "ESTADO_PAGO", "OBSERVACIONES"
             ] if c in df_show.columns]
             styler = df_show[cols_rec].style.map(estilo_semaforo, subset=[c for c in ["ESTADO_AUDITORIA", "ESTADO_PAGO"] if c in cols_rec])
-            st.dataframe(styler, use_container_width=True, hide_index=True)
+
+            evt_tabla = st.dataframe(
+                styler,
+                use_container_width=True,
+                hide_index=True,
+                on_select="rerun",
+                selection_mode="single-row",
+                key=f"tbl_recibos_{filtro_mens}_{filtro_aud}_{filtro_pago}"
+            )
+
+            # Detectar fila seleccionada en la tabla para vistas previas rápidas
+            sel_rows = []
+            if evt_tabla is not None:
+                sel_obj = getattr(evt_tabla, "selection", None)
+                if sel_obj is not None:
+                    sel_rows = list(sel_obj.rows) if hasattr(sel_obj, "rows") else list(sel_obj.get("rows", []))
+
+            fila_tabla_sel = None
+            id_tabla_sel = None
+            if sel_rows and 0 <= sel_rows[0] < len(df_show):
+                fila_tabla_sel = df_show.iloc[sel_rows[0]]
+                id_tabla_sel = str(fila_tabla_sel.get("ID_REGISTRO", "")).strip()
+
+            # Barra compacta de vista previa directa asociada a la fila seleccionada
+            cp_info, cp_rec, cp_pag = st.columns([2.2, 1, 1])
+            if fila_tabla_sel is not None:
+                link_rec_tbl = str(fila_tabla_sel.get("LINK_FOTO_DRIVE", "")).strip()
+                link_pag_tbl = str(fila_tabla_sel.get("LINK_PAGO", "")).strip()
+                with cp_info:
+                    st.markdown(
+                        f"Fila seleccionada: **`{id_tabla_sel}`** · {fila_tabla_sel.get('MENSAJERO', '')} · "
+                        f"`{fila_tabla_sel.get('N_FACTURA', '')}` · **{fila_tabla_sel.get('VALOR', '')}**"
+                    )
+                if cp_rec.button(
+                    "👁️ Ver Recibo",
+                    use_container_width=True,
+                    disabled=(not link_rec_tbl),
+                    help="Abre el recibo o factura PDF en vista privada." if link_rec_tbl else "Sin archivo de recibo adjunto.",
+                    key=f"tbl_btn_rec_{id_tabla_sel}"
+                ):
+                    mostrar_soporte_privado(
+                        link_rec_tbl,
+                        f"Recibo {fila_tabla_sel.get('N_FACTURA', '')} - {fila_tabla_sel.get('MENSAJERO', '')}"
+                    )
+                if cp_pag.button(
+                    "👁️ Ver Transferencia",
+                    use_container_width=True,
+                    disabled=(not link_pag_tbl),
+                    help="Abre el comprobante de transferencia vinculado." if link_pag_tbl else "Este recibo aún no tiene transferencia vinculada.",
+                    key=f"tbl_btn_pag_{id_tabla_sel}"
+                ):
+                    mostrar_soporte_privado(
+                        link_pag_tbl,
+                        f"Soporte Transferencia - ID {id_tabla_sel} ({fila_tabla_sel.get('MENSAJERO', '')})"
+                    )
+            else:
+                cp_info.caption("💡 Haz clic en la casilla izquierda de cualquier fila para ver aquí su recibo y transferencia, y cargarla abajo en Auditoría.")
 
             st.markdown("---")
             st.markdown("### ⚖️ Revisión Manual, Nota y Cruce Directo")
@@ -2148,6 +2567,13 @@ def vista_admin(user):
                 lbl_o = f"{icono_o} {rid_o} | {r_opt.get('MENSAJERO', '')} | {r_opt.get('N_FACTURA', '')} | {r_opt.get('VALOR', '')} | {est_a_o} · {est_p_o}"
                 opciones_rec.append(rid_o)
                 mapa_rec_aud[rid_o] = lbl_o
+
+            # Sincronizar el desplegable de auditoría cuando Julieth selecciona una fila distinta en la tabla
+            if id_tabla_sel and id_tabla_sel != st.session_state.ultimo_id_tabla_rec and id_tabla_sel in opciones_rec:
+                st.session_state.ultimo_id_tabla_rec = id_tabla_sel
+                st.session_state["adm_aud_unificado_id"] = id_tabla_sel
+            elif not id_tabla_sel:
+                st.session_state.ultimo_id_tabla_rec = None
 
             id_sel_aud = st.selectbox(
                 "Selecciona el recibo a revisar / auditar (prioriza Revisión Manual y Pendientes):",
