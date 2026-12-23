@@ -531,19 +531,25 @@ def etiqueta_mensajero_select(row, placas_compartidas):
     return f"{nom} ({pla})"
 
 def resolver_owner_movimiento(row, idx_users, col_usr="USUARIO", col_nom="MENSAJERO", col_pla="PLACA", permitir_principal_compartida=False):
-    """Asigna cada movimiento a un único USUARIO para evitar duplicados cuando comparten placa."""
+    """Asigna cada movimiento a un único USUARIO; si USUARIO y MENSAJERO discrepan, prioriza MENSAJERO."""
     u_raw = str(row.get(col_usr, "")).strip().upper() if (col_usr and col_usr in row) else ""
-    if u_raw and u_raw in idx_users["mapa_por_usuario"]:
-        return u_raw
-
     nom_raw = normalizar_texto(row.get(col_nom, "")) if (col_nom and col_nom in row) else ""
     pla_raw = str(row.get(col_pla, "")).strip().upper() if (col_pla and col_pla in row) else ""
 
+    owner_nom = ""
     if nom_raw:
         if nom_raw not in idx_users["nombres_ambiguos"] and nom_raw in idx_users["mapa_por_nombre"]:
-            return idx_users["mapa_por_nombre"][nom_raw]
-        if (nom_raw, pla_raw) in idx_users["mapa_nombre_placa"]:
-            return idx_users["mapa_nombre_placa"][(nom_raw, pla_raw)]
+            owner_nom = idx_users["mapa_por_nombre"][nom_raw]
+        elif (nom_raw, pla_raw) in idx_users["mapa_nombre_placa"] and nom_raw not in idx_users["nombres_ambiguos"]:
+            owner_nom = idx_users["mapa_nombre_placa"][(nom_raw, pla_raw)]
+
+    if u_raw and u_raw in idx_users["mapa_por_usuario"]:
+        if owner_nom and owner_nom != u_raw:
+            return owner_nom
+        return u_raw
+
+    if owner_nom:
+        return owner_nom
 
     if u_raw:
         # Si ya trae un USUARIO explícito aunque haya sido borrado de USUARIOS, respetarlo
@@ -1353,8 +1359,8 @@ def dialogo_confirmar_recibo(info, img_bytes, user, mensajero_destino=None, es_c
                     ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
                     info["fecha_recibo"].strftime("%Y-%m-%d"),
                     obtener_quincena(info["fecha_recibo"]),
-                    titular["USUARIO"],
-                    titular["NOMBRE_COMPLETO"],
+                    str(titular["USUARIO"]).strip().upper(),
+                    str(titular["NOMBRE_COMPLETO"]).strip(),
                     info["placa_asig"],
                     info["placa_leida"],
                     fac_limpia,
@@ -1956,7 +1962,7 @@ def vista_mensajero(user):
                         st.warning("No se detectó QR ni CUFE DIAN, pero se extrajeron datos. Verifica los campos.")
 
                     placa_asig = str(user["PLACA_ASIGNADA"]).upper().strip()
-                    if datos["placa_recibo"] and datos["placa_recibo"] != placa_asig:
+                    if datos["placa_recibo"] and re.sub(r"\s+", "", str(datos["placa_recibo"])).upper() != re.sub(r"\s+", "", placa_asig):
                         st.warning(
                             f"⚠️ Atención: La placa detectada ({datos['placa_recibo']}) es diferente a tu placa asignada ({placa_asig}). "
                             "El registro quedará marcado para revisión."
@@ -1970,7 +1976,7 @@ def vista_mensajero(user):
                     with st.form(f"confirmar_recibo_{st.session_state.upload_key}"):
                         f_recibo = st.date_input("Fecha del recibo", value=fecha_def_m)
                         n_fac = st.text_input("Número de Factura / Recibo", value=datos["n_factura"])
-                        placa_leida = st.text_input("Placa detectada en el recibo", value=datos["placa_recibo"]).upper().strip()
+                        placa_leida = re.sub(r"\s+", "", st.text_input("Placa detectada en el recibo", value=datos["placa_recibo"])).upper()
                         valor = st.number_input("Valor Total ($ COP)", min_value=0, step=500, value=int(datos["valor"]))
                         obs = st.text_input("Observaciones (opcional)")
                         enviar = st.form_submit_button("Registrar Recibo", type="primary", use_container_width=True)
@@ -2022,7 +2028,17 @@ def vista_mensajero(user):
     with tab2:
         df_rec = cargar_hoja("REGISTRO_RECIBOS")
         if not df_rec.empty:
-            mis_rec = df_rec[df_rec["USUARIO"].astype(str).str.upper() == str(user["USUARIO"]).upper()]
+            df_usr_t2 = cargar_hoja("USUARIOS")
+            idx_u_t2 = construir_indice_usuarios(df_usr_t2)
+            usr_u_t2 = str(user["USUARIO"]).strip().upper()
+            mask_t2 = [
+                resolver_owner_movimiento(
+                    r, idx_u_t2, col_usr="USUARIO", col_nom="MENSAJERO", col_pla="PLACA_ASIGNADA",
+                    permitir_principal_compartida=False
+                ) == usr_u_t2
+                for _, r in df_rec.iterrows()
+            ]
+            mis_rec = df_rec[mask_t2]
             if not mis_rec.empty:
                 cols = [c for c in ["ID_REGISTRO", "FECHA_RECIBO", "N_FACTURA", "PLACA_RECIBO", "VALOR", "ESTADO_AUDITORIA", "ESTADO_PAGO"] if c in mis_rec.columns]
                 styler = mis_rec[cols].style.map(estilo_semaforo, subset=[c for c in ["ESTADO_AUDITORIA", "ESTADO_PAGO"] if c in cols])
@@ -2642,11 +2658,15 @@ def vista_admin(user):
 
                         c_r3, c_r4 = st.columns(2)
                         n_fac_adm = c_r3.text_input("Número de Factura / Recibo", value=datos_adm["n_factura"])
-                        placa_leida_adm = c_r4.text_input(
-                            "Placa en el recibo",
-                            value=datos_adm["placa_recibo"],
-                            placeholder=f"Ej: {placa_asig_rec}"
-                        ).upper().strip()
+                        placa_leida_adm = re.sub(
+                            r"\s+",
+                            "",
+                            c_r4.text_input(
+                                "Placa en el recibo",
+                                value=datos_adm["placa_recibo"],
+                                placeholder=f"Ej: {placa_asig_rec}"
+                            )
+                        ).upper()
 
                         motivo_carga = st.selectbox(
                             "Motivo de la carga manual:",
@@ -2924,6 +2944,13 @@ def vista_admin(user):
                         f"- **Placa asignada:** `{placa_asig_aud}` | **Placa leída (OCR):** `{placa_rec_aud}`\n"
                         f"- **Estado actual:** `{est_aud_act}` | **Pago:** `{est_pag_act}`"
                     )
+                    usr_hoja_aud = str(fila_sel_aud.get("USUARIO", "")).strip().upper()
+                    if usr_hoja_aud and usr_titular_aud and usr_hoja_aud != usr_titular_aud:
+                        st.warning(
+                            f"⚠️ En `REGISTRO_RECIBOS`, la columna `USUARIO` dice `{usr_hoja_aud}`, "
+                            f"pero `MENSAJERO` corresponde a `{usr_titular_aud}`. La app lo atribuye a "
+                            f"`{usr_titular_aud}`; actualiza esa celda en Google Sheets para mantener el histórico limpio."
+                        )
                     if obs_act_aud:
                         st.caption(f"📝 **Observaciones actuales:** {obs_act_aud}")
 
