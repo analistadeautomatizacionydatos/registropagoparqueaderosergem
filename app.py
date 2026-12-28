@@ -280,11 +280,21 @@ def cargar_hoja_sin_cache(nombre_hoja):
     return _lista_a_df(data_json.get("data", []))
 
 @st.cache_data(ttl=45, show_spinner=False)
+def consultar_buzon_drive():
+    """Consulta Buzon_Transferencias devolviendo (archivos, error_msg) sin ocultar fallos."""
+    try:
+        resp = HTTP.get(APPS_SCRIPT_URL, params={"accion": "listar_buzon"}, timeout=30)
+        resp.raise_for_status()
+        data_json = resp.json()
+        if not data_json.get("ok"):
+            return [], str(data_json.get("error", "Error leyendo Buzon_Transferencias"))
+        return list(data_json.get("archivos", [])), ""
+    except Exception as e:
+        return [], str(e)
+
 def listar_buzon_drive():
-    resp = HTTP.get(APPS_SCRIPT_URL, params={"accion": "listar_buzon"}, timeout=30)
-    resp.raise_for_status()
-    data_json = resp.json()
-    return data_json.get("archivos", []) if data_json.get("ok") else []
+    archivos, _ = consultar_buzon_drive()
+    return archivos
 
 @st.cache_data(ttl=300, show_spinner=False)
 def obtener_archivo_privado(file_id):
@@ -292,7 +302,7 @@ def obtener_archivo_privado(file_id):
     resp.raise_for_status()
     return resp.json()
 
-def subir_soporte_drive(file_bytes, filename, tipo="recibo", mime_type="image/jpeg"):
+def subir_soporte_drive(file_bytes, filename, tipo="recibo", mime_type="image/jpeg", retornar_respuesta=False):
     payload = {
         "accion": "subir_soporte",
         "tipo": tipo,
@@ -305,7 +315,7 @@ def subir_soporte_drive(file_bytes, filename, tipo="recibo", mime_type="image/jp
     res = resp.json()
     if not res.get("ok"):
         raise RuntimeError(res.get("error", "Error subiendo archivo"))
-    return res.get("id", "")
+    return res if retornar_respuesta else res.get("id", "")
 
 def mover_archivo_de_buzon(file_id, nuevo_nombre):
     payload = {
@@ -1365,6 +1375,7 @@ def analizar_recibo(image_bytes):
         "cufe": "",
         "placa_recibo": "",
         "qr_detectado": False,
+        "es_transferencia_detectada": False,
         "calidad_ok": False
     }
 
@@ -1376,7 +1387,24 @@ def analizar_recibo(image_bytes):
             qr_texto = qr_mayor.data.decode("utf-8", errors="ignore")
             break
 
-    if qr_texto:
+    texto = pytesseract.image_to_string(gray, lang="spa+eng", config="--psm 4")
+    txt_up = texto.upper()
+    qr_up = qr_texto.upper()
+    es_qr_dian = bool(
+        qr_texto and re.search(r"(NUMFAC|VALTOLFAC|CUFE|DOCUMENTKEY|DIAN\.GOV\.CO|NITFAC)", qr_up)
+    )
+    parece_transferencia = bool(
+        any(k in txt_up for k in [
+            "ENVIO REALIZADO", "ENVÍO REALIZADO", "ENVIO A BANCO", "ENVÍO A BANCO",
+            "ESCANEA ESTE QR CON NEQUI", "COMPROBANTE DE PAGO", "TRANSFERENCIA EXITOSA",
+            "TRANSFERISTE", "LLAVE BRE-B"
+        ])
+        or ("NEQUI" in qr_up)
+    )
+    if parece_transferencia and not es_qr_dian:
+        resultado["es_transferencia_detectada"] = True
+
+    if es_qr_dian:
         resultado["qr_detectado"] = True
         m_fac = re.search(r"NumFac[:=]\s*([A-Z0-9\-]+)", qr_texto, re.IGNORECASE)
         m_fec = re.search(r"FecFac[:=]\s*(\d{4}-\d{2}-\d{2})", qr_texto, re.IGNORECASE)
@@ -1387,8 +1415,6 @@ def analizar_recibo(image_bytes):
         if m_fec: resultado["fecha_recibo"] = m_fec.group(1).strip()
         if m_val: resultado["valor"] = int(float(m_val.group(1)))
         if m_cufe: resultado["cufe"] = m_cufe.group(1).strip()
-
-    texto = pytesseract.image_to_string(gray, lang="spa+eng", config="--psm 4")
     resultado["placa_recibo"] = extraer_placa_de_texto(texto)
 
     if not resultado["placa_recibo"]:
@@ -1445,6 +1471,8 @@ def _parsear_texto_transferencia(texto):
     t_up = texto.upper()
     if "BRE-B" in t_up:
         res["canal"] = "Bre-B"
+    elif "ENVÍO A BANCO" in t_up or "ENVIO A BANCO" in t_up:
+        res["canal"] = "Nequi (Envío a banco)"
     elif "NEQUI" in t_up and ("ENVÍO REALIZADO" in t_up or "ENVIO REALIZADO" in t_up or "NÚMERO NEQUI" in t_up or "NUMERO NEQUI" in t_up):
         res["canal"] = "Nequi"
     elif "DAVIPLATA" in t_up:
@@ -2039,6 +2067,8 @@ for key_def, val_def in [
     ("user", None),
     ("upload_key", 0),
     ("pago_key", 0),
+    ("buzon_upload_key", 0),
+    ("msg_buzon_subida", None),
     ("recibo_admin_key", 0),
     ("msg_exito_recibo", None),
     ("msg_exito_recibo_admin", None),
@@ -2438,6 +2468,8 @@ def vista_mensajero(user):
                     with st.spinner("Analizando QR DIAN y extrayendo datos..."):
                         datos = analizar_recibo(img_bytes)
 
+                if datos.get("es_transferencia_detectada"):
+                    st.warning("⚠️ Esta imagen parece un **comprobante de transferencia bancaria o Nequi**, no un recibo de parqueadero. Verifica que estés subiendo la tirilla o factura del parqueadero.")
                 if es_pdf_up and datos.get("dependencia_faltante"):
                     st.error("El servidor aún no tiene instalado el lector de PDF (`pypdf`). Contacta al administrador o sube una captura clara de la factura.")
                 elif not datos["calidad_ok"]:
@@ -2621,7 +2653,7 @@ def vista_mensajero(user):
 def barra_metricas_en_vivo(es_admin_alerta=False):
     try:
         df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS")
-        buzon = listar_buzon_drive()
+        buzon, err_buzon = consultar_buzon_drive()
     except Exception:
         st.caption("⏳ Sincronización automática en espera de respuesta de Google Sheets...")
         return
@@ -2657,6 +2689,8 @@ def barra_metricas_en_vivo(es_admin_alerta=False):
     m2.metric("⏳ Recibos Pendientes Pago", pend_pago)
     m3.metric("⚠️ En Revisión Manual", rev_man)
     m4.metric("🕒 Última sincronización (COL)", ahora_colombia().strftime("%H:%M:%S"))
+    if err_buzon:
+        st.caption(f"⚠️ No se pudo leer `Buzon_Transferencias`: {err_buzon}")
 
 # ==============================================================================
 # VISTA GERENCIA (SOLO LECTURA — 1 SOLA LLAMADA cargar_todo())
@@ -2827,6 +2861,103 @@ def vista_admin(user):
 
         st.markdown("---")
 
+        archivos_buzon, err_buzon_tab = consultar_buzon_drive()
+
+        if st.session_state.msg_buzon_subida:
+            tipo_bz, txt_bz = st.session_state.msg_buzon_subida
+            if tipo_bz == "success":
+                st.success(txt_bz)
+            elif tipo_bz == "warning":
+                st.warning(txt_bz)
+            else:
+                st.error(txt_bz)
+            st.session_state.msg_buzon_subida = None
+
+        c_bz_info, c_bz_btn = st.columns([3.2, 1])
+        with c_bz_info:
+            if err_buzon_tab:
+                st.error(f"⚠️ Error leyendo `Buzon_Transferencias`: {err_buzon_tab}")
+            elif archivos_buzon:
+                st.success(f"📥 Hay **{len(archivos_buzon)}** comprobante(s) pendiente(s) en `Buzon_Transferencias`.")
+            else:
+                st.info("📭 El buzón está vacío por ahora — ya dejamos lista la opción **📤 Subir comprobante manualmente**.")
+        with c_bz_btn:
+            if st.button("🔄 Refrescar buzón", use_container_width=True, key="btn_refrescar_buzon"):
+                consultar_buzon_drive.clear()
+                obtener_archivo_privado.clear()
+                st.rerun()
+
+        with st.expander("📱 Enviar comprobante al Buzón (desde el celular, sin usar la app de Drive)", expanded=False):
+            st.caption(
+                "Úsalo si desde el celular no llegan las fotos al compartir desde Nequi: "
+                "elige una o varias capturas de la galería y se guardan directo en `Buzon_Transferencias` "
+                "usando la cuenta de SERGEM (sin consumir el espacio personal de Gmail)."
+            )
+            archivos_cel = st.file_uploader(
+                "Selecciona pantallazo(s) o PDF de transferencia / reintegro",
+                type=["jpg", "jpeg", "png", "webp", "pdf"],
+                accept_multiple_files=True,
+                key=f"up_buzon_cel_{st.session_state.buzon_upload_key}"
+            )
+            if archivos_cel:
+                if st.button("📥 Guardar en Buzon_Transferencias", type="primary", use_container_width=True, key="btn_guardar_buzon_cel"):
+                    subidos_ok = []
+                    errores_bz = []
+                    alerta_carpeta = ""
+                    ts_bz = ahora_colombia().strftime("%Y%m%d_%H%M%S")
+                    mime_map_bz = {
+                        "pdf": "application/pdf",
+                        "png": "image/png",
+                        "webp": "image/webp",
+                        "jpg": "image/jpeg",
+                        "jpeg": "image/jpeg",
+                    }
+                    with st.spinner("Subiendo comprobante(s) al Buzón de SERGEM..."):
+                        for idx_bz, arch_bz in enumerate(archivos_cel, start=1):
+                            raw_bz = arch_bz.getvalue()
+                            nom_ori_bz = getattr(arch_bz, "name", "comprobante.jpg") or "comprobante.jpg"
+                            ext_bz = nom_ori_bz.rsplit(".", 1)[-1].lower() if "." in nom_ori_bz else "jpg"
+                            mime_bz = mime_map_bz.get(ext_bz, "image/jpeg")
+                            base_limpia = re.sub(r"[^A-Za-z0-9._-]+", "_", nom_ori_bz.rsplit(".", 1)[0]).strip("_")
+                            if not base_limpia or base_limpia.lower() in {"file", "image", "img", "comprobante"}:
+                                nom_final_bz = f"BUZ_{ts_bz}_{idx_bz}.{ext_bz}"
+                            else:
+                                nom_final_bz = f"BUZ_{ts_bz}_{idx_bz}_{base_limpia[:35]}.{ext_bz}"
+                            try:
+                                res_bz = subir_soporte_drive(
+                                    raw_bz, nom_final_bz, tipo="buzon", mime_type=mime_bz, retornar_respuesta=True
+                                )
+                                carp_dest = str(res_bz.get("carpeta", "")).strip()
+                                if "BUZON" not in normalizar_texto(carp_dest):
+                                    alerta_carpeta = (
+                                        f" (⚠️ El archivo se guardó en **{carp_dest or 'otra carpeta'}** en lugar de `Buzon_Transferencias`. "
+                                        "Publica una **Nueva versión** de `Código.gs` en Apps Script para activar `tipo: 'buzon'`.)"
+                                    )
+                                subidos_ok.append(res_bz.get("nombre", nom_final_bz))
+                            except Exception as e_bz:
+                                errores_bz.append(f"{nom_ori_bz}: {e_bz}")
+                    consultar_buzon_drive.clear()
+                    obtener_archivo_privado.clear()
+                    st.session_state.buzon_upload_key += 1
+                    if subidos_ok and not errores_bz and not alerta_carpeta:
+                        st.session_state.msg_buzon_subida = (
+                            "success",
+                            f"✅ {len(subidos_ok)} comprobante(s) guardado(s) en `Buzon_Transferencias`: " + ", ".join(subidos_ok)
+                        )
+                    elif subidos_ok:
+                        extra_e = (" | Errores: " + "; ".join(errores_bz)) if errores_bz else ""
+                        st.session_state.msg_buzon_subida = (
+                            "warning",
+                            f"Subido(s): {', '.join(subidos_ok)}.{alerta_carpeta}{extra_e}"
+                        )
+                    else:
+                        st.session_state.msg_buzon_subida = (
+                            "error",
+                            "No se pudo subir al buzón: " + "; ".join(errores_bz)
+                        )
+                    st.rerun()
+
+        idx_origen_def = 0 if archivos_buzon else 1
         origen = st.radio(
             "¿De dónde deseas tomar el comprobante?",
             [
@@ -2834,7 +2965,9 @@ def vista_admin(user):
                 "📤 Subir comprobante manualmente",
                 "💵 Reintegro en efectivo (sin comprobante)"
             ],
-            horizontal=True
+            index=idx_origen_def,
+            horizontal=True,
+            key=f"origen_pago_{st.session_state.pago_key}_{1 if archivos_buzon else 0}"
         )
 
         img_bytes = None
@@ -2844,9 +2977,8 @@ def vista_admin(user):
         es_modo_efectivo = (origen == "💵 Reintegro en efectivo (sin comprobante)")
 
         if origen == "📥 Desde Buzón de Drive":
-            archivos_buzon = listar_buzon_drive()
             if not archivos_buzon:
-                st.info("No hay comprobantes pendientes en **Buzon_Transferencias**. Comparte uno desde tu banco a Drive o usa **Subir comprobante manualmente**.")
+                st.info("No hay comprobantes pendientes en **Buzon_Transferencias**. Usa **📤 Subir comprobante manualmente** o el bloque de arriba para enviarlo directo al buzón.")
             else:
                 opciones_buzon = [f"{a['nombre']} ({a['fecha']})" for a in archivos_buzon]
                 idx_sel = st.selectbox("Selecciona el comprobante para previsualizar y cruzar:", range(len(archivos_buzon)), format_func=lambda i: opciones_buzon[i])
@@ -2856,9 +2988,14 @@ def vista_admin(user):
                 es_pdf = "pdf" in archivo_actual.get("mime_type", "").lower() or nombre_orig.lower().endswith(".pdf")
 
                 with st.spinner("Cargando vista previa y leyendo comprobante con OCR..."):
-                    res_file = obtener_archivo_privado(file_id_buzon)
-                if res_file.get("ok"):
-                    img_bytes = base64.b64decode(res_file["base64"])
+                    try:
+                        res_file = obtener_archivo_privado(file_id_buzon)
+                        if res_file.get("ok"):
+                            img_bytes = base64.b64decode(res_file["base64"])
+                        else:
+                            st.error(f"No se pudo abrir el comprobante seleccionado: {res_file.get('error', 'Error desconocido')}")
+                    except Exception as e_dl:
+                        st.error(f"Error descargando la vista previa desde Drive: {e_dl}")
         elif origen == "📤 Subir comprobante manualmente":
             archivo_up = st.file_uploader(
                 "Sube el comprobante de transferencia o reintegro (Imagen o PDF)",
@@ -3270,6 +3407,8 @@ def vista_admin(user):
                                 st.warning("⚠️ No se pudo ejecutar la lectura automática en esta imagen. Ingresa los datos manualmente.")
 
                     tiene_cufe_adm = bool(str(datos_adm.get("cufe", "")).strip())
+                    if datos_adm.get("es_transferencia_detectada"):
+                        st.error("🚫 Esta imagen parece un **comprobante de transferencia bancaria o Nequi (pago o reintegro)**, NO un recibo de parqueadero. Cárgalo en la pestaña **💳 Procesar Pagos (Buzón / Subida)** para no alterar la liquidación.")
                     if es_pdf_adm and datos_adm.get("dependencia_faltante"):
                         st.warning("📄 PDF cargado: instala `pypdf` en `requirements.txt` para lectura automática. Mientras tanto ingresa los datos manualmente.")
                     elif datos_adm["qr_detectado"]:
