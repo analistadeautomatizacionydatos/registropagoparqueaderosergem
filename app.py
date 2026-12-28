@@ -368,6 +368,14 @@ def conciliar_anticipos_backend(usuario, rol, placa="", id_registro="", id_pago=
     resp.raise_for_status()
     return resp.json()
 
+def registrar_reintegro_backend(payload_reintegro):
+    """Registra un REINTEGRO en negativo en CONSIGNACIONES y descuenta anticipos abiertos."""
+    payload = {"accion": "registrar_reintegro"}
+    payload.update(payload_reintegro)
+    resp = HTTP.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    resp.raise_for_status()
+    return resp.json()
+
 def registrar_log(usuario, rol, evento, detalle, async_bg=True):
     payload = {
         "accion": "registrar_log",
@@ -405,17 +413,39 @@ def a_numero(val):
     if pd.isna(val) or str(val).strip() == "":
         return 0
     s = str(val).strip()
-    neg = s.startswith("-")
-    limpio = re.sub(r"[\.,]\d{2}$", "", s)
+    # Soporta "-17000", "-$17,000", "$-17,000", "- $ 17.000,00" y "($17,000)"
+    neg = bool(
+        re.match(r"^\s*-", s)
+        or re.search(r"-\s*\$?\s*\d", s)
+        or re.search(r"\$\s*-", s)
+        or (s.startswith("(") and s.endswith(")"))
+    )
+    limpio = re.sub(r"[\.,]\d{2}\)?$", "", s)
     dig = re.sub(r"\D", "", limpio)
     num = int(dig) if dig.isdigit() else 0
-    return -num if neg else num
+    return -num if (neg and num > 0) else num
 
-def extraer_saldo_disponible_consig(rel_raw, val_consig):
-    """Devuelve el saldo disponible de una consignación (ANTICIPO_GENERAL o saldo a favor remanente)."""
+def es_movimiento_reintegro(row):
+    """Identifica filas de REINTEGRO (devolución de dinero del mensajero a SERGEM)."""
+    tipo = str(row.get("TIPO_MOVIMIENTO", "")).upper().strip()
+    rel = str(row.get("ID_REGISTRO_RELACIONADO", "")).upper()
+    obs = str(row.get("OBSERVACIONES", "")).upper().strip()
+    val = a_numero(row.get("VALOR_CONSIGNADO", 0))
+    return tipo == "REINTEGRO" or ("REINTEGRO" in rel) or obs.startswith("[REINTEGRO]") or (val < 0)
+
+def extraer_saldo_disponible_consig(rel_raw, val_consig, obs_raw="", tipo_raw=""):
+    """Devuelve el saldo disponible de una consignación (excluye filas REINTEGRO)."""
+    val_num = a_numero(val_consig)
+    if (
+        str(tipo_raw or "").upper().strip() == "REINTEGRO"
+        or "REINTEGRO" in str(rel_raw or "").upper()
+        or str(obs_raw or "").upper().strip().startswith("[REINTEGRO]")
+        or val_num < 0
+    ):
+        return 0
     s = str(rel_raw or "").strip()
     if s.upper() == "ANTICIPO_GENERAL":
-        return a_numero(val_consig)
+        return val_num
     m = re.search(r"Saldo\s+(?:a\s+favor|anticipo)\s*:\s*\$?\s*([\d\.,]+)", s, re.IGNORECASE)
     if m:
         return a_numero(m.group(1))
@@ -448,6 +478,267 @@ def filtrar_mensajeros_validos(df_users, solo_activos=False):
     if solo_activos and "ESTADO" in df_m.columns:
         df_m = df_m[df_m["ESTADO"].astype(str).str.upper().str.strip() == "ACTIVO"].copy()
     return df_m.reset_index(drop=True)
+
+_PALABRAS_RUIDO_CUENTA = {
+    "NEQUI", "DAVIPLATA", "BANCOLOMBIA", "AHORROS", "AHORRO", "CORRIENTE",
+    "CUENTA", "CTA", "LLAVE", "BREB", "BRE", "NU", "NUBANK", "LULO",
+    "DALE", "MOVII", "BANCO", "NO", "NRO", "NUM", "NUMERO", "CEL", "CELULAR"
+}
+
+def encontrar_columna_cuenta(df_users):
+    """Localiza de forma flexible la columna 'CUENTA AHORROS/ NEQUI/ LLAVE' en USUARIOS."""
+    if df_users is None or df_users.empty:
+        return None
+    for col in df_users.columns:
+        c_norm = normalizar_texto(col)
+        if any(k in c_norm for k in ["CUENTA", "NEQUI", "LLAVE", "AHORRO"]):
+            return col
+    return None
+
+def extraer_tokens_cuenta(raw_val):
+    """Extrae tokens comparables (exactos, sin ceros iniciales si >=7 dígitos, +57 y @llave)."""
+    tokens = set()
+    if raw_val is None or pd.isna(raw_val):
+        return tokens
+    s = str(raw_val).strip()
+    if not s or s.upper() in {"N/A", "NA", "NONE", "SIN CUENTA"}:
+        return tokens
+
+    partes = re.split(r"[/,;|\n]+", s)
+    for parte in partes:
+        p = parte.strip()
+        if not p:
+            continue
+        # 1. Llave con @ (ej. @usuario)
+        for m_arr in re.finditer(r"@[A-Za-z0-9._-]{3,30}", p):
+            tokens.add(m_arr.group(0).upper())
+        # 2. Sub-cadenas numéricas (incluye Bancolombia 002-432639-21, Nequi 301 799 8214, etc.)
+        for m_num in re.finditer(r"\d[\d\s\-]{5,22}\d", p):
+            dig = re.sub(r"\D", "", m_num.group(0))
+            if len(dig) >= 7:
+                tokens.add(dig)
+                sin_ceros = dig.lstrip("0")
+                if len(sin_ceros) >= 7:
+                    tokens.add(sin_ceros)
+                if len(dig) == 12 and dig.startswith("57") and dig[2] == "3":
+                    tokens.add(dig[2:])
+        # 3. Llave alfanumérica compacta (sin prefijos genéricos)
+        p_up = normalizar_texto(p)
+        p_clean = re.sub(r"[^A-Z0-9@._-]", "", p_up.replace(" ", ""))
+        if (
+            len(p_clean) >= 6
+            and p_clean not in _PALABRAS_RUIDO_CUENTA
+            and re.search(r"[A-Z]", p_clean)
+            and re.search(r"\d", p_clean)
+        ):
+            tokens.add(p_clean)
+    return tokens
+
+def extraer_tokens_celular(raw_val):
+    """Extrae los últimos 10 dígitos de un celular colombiano."""
+    tokens = set()
+    if raw_val is None or pd.isna(raw_val):
+        return tokens
+    dig = re.sub(r"\D", "", str(raw_val))
+    if len(dig) >= 10:
+        ult10 = dig[-10:]
+        if ult10.startswith("3"):
+            tokens.add(ult10)
+    return tokens
+
+def construir_indice_cuentas(df_users):
+    """Indexa cuentas/Nequi/llaves (col I), celulares (col H) y cuentas ADMIN para detección automática."""
+    col_cta = encontrar_columna_cuenta(df_users)
+    cuentas_por_token = {}
+    celulares_por_token = {}
+    cuentas_admin = set()
+    nombres_admin = []
+
+    if df_users is None or df_users.empty:
+        return {
+            "col_cuenta": col_cta,
+            "cuentas_por_token": cuentas_por_token,
+            "celulares_por_token": celulares_por_token,
+            "cuentas_admin": cuentas_admin,
+            "nombres_admin": nombres_admin,
+        }
+
+    for _, r in df_users.iterrows():
+        rol = str(r.get("ROL", "")).upper().strip()
+        usr = str(r.get("USUARIO", "")).upper().strip()
+        nom = str(r.get("NOMBRE_COMPLETO", "")).strip()
+        est = str(r.get("ESTADO", "")).upper().strip()
+        pla = str(r.get("PLACA_ASIGNADA", "")).upper().strip()
+        cta_raw = str(r.get(col_cta, "")).strip() if col_cta else ""
+        cel_raw = str(r.get("CELULAR", "")).strip() if "CELULAR" in df_users.columns else ""
+
+        toks_cta = extraer_tokens_cuenta(cta_raw)
+        toks_cel = extraer_tokens_celular(cel_raw)
+
+        if rol in {"ADMIN", "GERENCIA"}:
+            cuentas_admin.update(toks_cta)
+            cuentas_admin.update(toks_cel)
+            nom_n = normalizar_texto(re.sub(r"\(.*?\)", "", nom))
+            if nom_n and nom_n != "GERENCIA GENERAL":
+                nombres_admin.append(nom_n)
+            continue
+
+        if rol != "MENSAJERO" or not es_usuario_valido(r):
+            continue
+
+        entry = {
+            "USUARIO": usr,
+            "NOMBRE_COMPLETO": nom,
+            "PLACA_ASIGNADA": pla,
+            "ESTADO": est,
+            "CUENTA_RAW": cta_raw,
+            "CELULAR_RAW": cel_raw,
+        }
+        for t in toks_cta:
+            cuentas_por_token.setdefault(t, []).append(entry)
+        for t in toks_cel:
+            celulares_por_token.setdefault(t, []).append(entry)
+
+    return {
+        "col_cuenta": col_cta,
+        "cuentas_por_token": cuentas_por_token,
+        "celulares_por_token": celulares_por_token,
+        "cuentas_admin": cuentas_admin,
+        "nombres_admin": nombres_admin,
+    }
+
+def detectar_mensajero_comprobante(datos_tr, df_users, usuarios_disponibles):
+    """Detecta el mensajero usando primero CUENTA AHORROS/ NEQUI/ LLAVE y luego CELULAR."""
+    idx_cta = construir_indice_cuentas(df_users)
+    set_disp = {str(u).upper().strip() for u in usuarios_disponibles if str(u).strip()}
+
+    prio = list(datos_tr.get("cuentas_prioritarias", []))
+    todas = list(datos_tr.get("cuentas_todas", []))
+    if datos_tr.get("celular_detectado"):
+        c_det = re.sub(r"\D", "", str(datos_tr["celular_detectado"]))
+        if c_det and c_det not in todas:
+            todas.append(c_det)
+
+    def _expandir(tok):
+        out = []
+        t = str(tok or "").strip().upper()
+        if not t:
+            return out
+        out.append(t)
+        if t.startswith("@"):
+            return out
+        dig = re.sub(r"\D", "", t)
+        if len(dig) >= 7:
+            if dig not in out:
+                out.append(dig)
+            sc = dig.lstrip("0")
+            if len(sc) >= 7 and sc not in out:
+                out.append(sc)
+            if len(dig) == 12 and dig.startswith("57") and dig[2] == "3":
+                if dig[2:] not in out:
+                    out.append(dig[2:])
+        return out
+
+    # Verificar si coincide con cuenta de ADMIN (posible REINTEGRO recibido por Julieth)
+    dest_norm = normalizar_texto(datos_tr.get("destinatario_texto", ""))
+    sugerir_reintegro = False
+    motivo_reintegro = ""
+    for lista_t in (prio, todas):
+        for tk in lista_t:
+            for exp in _expandir(tk):
+                if exp in idx_cta["cuentas_admin"]:
+                    sugerir_reintegro = True
+                    motivo_reintegro = f"Cuenta/Nequi destino ({exp}) registrada en un usuario ADMIN"
+                    break
+            if sugerir_reintegro:
+                break
+        if sugerir_reintegro:
+            break
+
+    if not sugerir_reintegro and dest_norm:
+        if "JULIETH" in dest_norm:
+            sugerir_reintegro = True
+            motivo_reintegro = f"Destinatario detectado: {datos_tr.get('destinatario_texto', '').strip()}"
+        else:
+            for n_adm in idx_cta["nombres_admin"]:
+                partes_a = n_adm.split()
+                if len(partes_a) >= 2 and n_adm in dest_norm:
+                    sugerir_reintegro = True
+                    motivo_reintegro = f"Destinatario detectado: {datos_tr.get('destinatario_texto', '').strip()}"
+                    break
+
+    # Buscar coincidencia en orden estricto:
+    # 1) Cuenta prioritaria -> CUENTA AHORROS/ NEQUI/ LLAVE
+    # 2) Cualquier token -> CUENTA AHORROS/ NEQUI/ LLAVE
+    # 3) Cuenta prioritaria -> CELULAR
+    # 4) Cualquier token -> CELULAR
+    busquedas = [
+        (prio, idx_cta["cuentas_por_token"], "CUENTA AHORROS/ NEQUI/ LLAVE"),
+        (todas, idx_cta["cuentas_por_token"], "CUENTA AHORROS/ NEQUI/ LLAVE"),
+        (prio, idx_cta["celulares_por_token"], "CELULAR"),
+        (todas, idx_cta["celulares_por_token"], "CELULAR"),
+    ]
+    inactivo_encontrado = None
+    for lista_toks, mapa, etiqueta in busquedas:
+        vistos = {}
+        tok_por_usr = {}
+        for tk in lista_toks:
+            for exp in _expandir(tk):
+                for entry in mapa.get(exp, []):
+                    u = entry["USUARIO"]
+                    vistos[u] = entry
+                    tok_por_usr.setdefault(u, exp)
+        if not vistos:
+            continue
+
+        activos_match = [e for u, e in vistos.items() if u in set_disp]
+        if len(activos_match) == 1:
+            e = activos_match[0]
+            return {
+                "usr_match": e["USUARIO"],
+                "metodo": etiqueta,
+                "token_match": tok_por_usr[e["USUARIO"]],
+                "alerta": "",
+                "detalle_alerta": "",
+                "sugerir_reintegro": sugerir_reintegro,
+                "motivo_reintegro": motivo_reintegro,
+            }
+        if len(activos_match) > 1:
+            nombres_amb = ", ".join(f"{e['NOMBRE_COMPLETO']} ({e['USUARIO']})" for e in activos_match)
+            return {
+                "usr_match": None,
+                "metodo": etiqueta,
+                "token_match": "",
+                "alerta": "ambiguo",
+                "detalle_alerta": f"El dato detectado coincide con varios mensajeros: {nombres_amb}. Selecciónalo manualmente.",
+                "sugerir_reintegro": sugerir_reintegro,
+                "motivo_reintegro": motivo_reintegro,
+            }
+        if inactivo_encontrado is None:
+            e_in = next(iter(vistos.values()))
+            inactivo_encontrado = (e_in, etiqueta, tok_por_usr[e_in["USUARIO"]])
+
+    if inactivo_encontrado is not None:
+        e_in, etq_in, tk_in = inactivo_encontrado
+        return {
+            "usr_match": None,
+            "metodo": etq_in,
+            "token_match": tk_in,
+            "alerta": "inactivo",
+            "detalle_alerta": f"El {etq_in.lower()} ({tk_in}) pertenece a {e_in['NOMBRE_COMPLETO']} ({e_in['USUARIO']} · INACTIVO).",
+            "sugerir_reintegro": sugerir_reintegro,
+            "motivo_reintegro": motivo_reintegro,
+        }
+
+    return {
+        "usr_match": None,
+        "metodo": "",
+        "token_match": "",
+        "alerta": "",
+        "detalle_alerta": "",
+        "sugerir_reintegro": sugerir_reintegro,
+        "motivo_reintegro": motivo_reintegro,
+    }
 
 def construir_indice_usuarios(df_users):
     """Construye mapas únicos para atribuir movimientos sin duplicar placas compartidas."""
@@ -588,7 +879,12 @@ def obtener_saldos_disponibles_df(df_con, placa="", usuario_titular="", idx_user
             return pd.DataFrame()
 
     df_tmp["SALDO_DISPONIBLE"] = [
-        extraer_saldo_disponible_consig(r.get("ID_REGISTRO_RELACIONADO", ""), r.get("VALOR_CONSIGNADO", 0))
+        extraer_saldo_disponible_consig(
+            r.get("ID_REGISTRO_RELACIONADO", ""),
+            r.get("VALOR_CONSIGNADO", 0),
+            r.get("OBSERVACIONES", ""),
+            r.get("TIPO_MOVIMIENTO", "")
+        )
         for _, r in df_tmp.iterrows()
     ]
     return df_tmp[df_tmp["SALDO_DISPONIBLE"] > 0].copy()
@@ -610,6 +906,7 @@ def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         total_consig = int(df_liq["CONSIGNADO"].sum()) if not df_liq.empty else 0
+        total_reint = int(df_liq["REINTEGROS"].sum()) if (not df_liq.empty and "REINTEGROS" in df_liq.columns) else 0
         total_gasto = int(df_liq["PARQUEADERO"].sum()) if not df_liq.empty else 0
         pend_leg = int(df_liq["PEND_LEGALIZAR"].sum()) if not df_liq.empty else 0
         saldo_fav_ant = int(df_liq["SALDO_FAV_ANT"].sum()) if not df_liq.empty else 0
@@ -629,6 +926,7 @@ def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
             ["", ""],
             ["1. EJECUCIÓN DE LA QUINCENA", "VALOR ($ COP)"],
             ["Total Consignado en Quincena", total_consig],
+            ["Total Reintegros (Devuelto a SERGEM)", total_reint],
             ["Total Gastado (Recibos Aprobados)", total_gasto],
             ["Total Pendiente por Legalizar", pend_leg],
             ["", ""],
@@ -647,8 +945,9 @@ def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
         pd.DataFrame(resumen_rows).to_excel(writer, sheet_name="Resumen_Ejecutivo", index=False, header=False)
 
         if not df_liq.empty:
-            res_flota = df_liq.groupby("FLOTA")[["CONSIGNADO", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FINAL"]].sum().reset_index()
-            res_flota.to_excel(writer, sheet_name="Resumen_Ejecutivo", startrow=22, index=False)
+            cols_fl = [c for c in ["CONSIGNADO", "REINTEGROS", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FINAL"] if c in df_liq.columns]
+            res_flota = df_liq.groupby("FLOTA")[cols_fl].sum().reset_index()
+            res_flota.to_excel(writer, sheet_name="Resumen_Ejecutivo", startrow=23, index=False)
 
         df_liq_exp = df_liq.copy()
         if not df_liq_exp.empty:
@@ -707,26 +1006,28 @@ def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
         ws_res.column_dimensions["C"].width = 18
         ws_res.column_dimensions["D"].width = 18
         ws_res.column_dimensions["E"].width = 18
+        ws_res.column_dimensions["F"].width = 18
 
-        for r in [1, 5, 10, 16]:
+        for r in [1, 5, 11, 17]:
             for c in [1, 2]:
                 cell = ws_res.cell(row=r, column=c)
                 cell.fill = fill_azul
                 cell.font = font_blanco
-        for r in [6, 7, 8, 11, 12, 13, 14]:
+        for r in [6, 7, 8, 9, 12, 13, 14, 15]:
             ws_res.cell(row=r, column=2).number_format = "$#,##0"
-        ws_res.cell(row=19, column=2).number_format = "0.0%"
-        for c in range(1, 6):
-            cell = ws_res.cell(row=23, column=c)
+        ws_res.cell(row=20, column=2).number_format = "0.0%"
+        fl_cols = ws_res.max_column if ws_res.max_row >= 24 else 5
+        for c in range(1, fl_cols + 1):
+            cell = ws_res.cell(row=24, column=c)
             cell.fill = fill_azul
             cell.font = font_blanco
-        for r in range(24, ws_res.max_row + 1):
-            for c in range(2, 6):
+        for r in range(25, ws_res.max_row + 1):
+            for c in range(2, fl_cols + 1):
                 ws_res.cell(row=r, column=c).number_format = "$#,##0"
 
         ws_liq = wb["Liquidacion_Quincenal"]
         headers_liq = [str(ws_liq.cell(row=1, column=c).value or "").strip() for c in range(1, ws_liq.max_column + 1)]
-        cols_mon_xls = {"CONSIGNADO", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FAV_ANT", "DISPONIBLE", "SALDO_NEG_ANT", "SALDO_FINAL"}
+        cols_mon_xls = {"CONSIGNADO", "REINTEGROS", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FAV_ANT", "DISPONIBLE", "SALDO_NEG_ANT", "SALDO_FINAL"}
         for c in range(1, ws_liq.max_column + 1):
             cell = ws_liq.cell(row=1, column=c)
             cell.fill = fill_azul
@@ -1126,25 +1427,28 @@ def analizar_recibo(image_bytes):
 
     return resultado
 
-@st.cache_data(ttl=600, show_spinner=False)
-def analizar_comprobante_transferencia(image_bytes):
-    pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    gray = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2GRAY)
-    texto = pytesseract.image_to_string(gray, lang="spa+eng", config="--psm 6")
-
+def _parsear_texto_transferencia(texto):
+    """Extrae monto, referencia, fecha, canal, destinatario y cuentas/llaves/celulares."""
     res = {
         "valor": 0,
         "referencia": "",
         "fecha": hoy_colombia().strftime("%Y-%m-%d"),
         "canal": "Transferencia",
-        "celular_detectado": ""
+        "celular_detectado": "",
+        "destinatario_texto": "",
+        "cuentas_prioritarias": [],
+        "cuentas_todas": [],
     }
+    if not texto or not texto.strip():
+        return res
 
     t_up = texto.upper()
     if "BRE-B" in t_up:
         res["canal"] = "Bre-B"
-    elif "NEQUI" in t_up and ("ENVÍO REALIZADO" in t_up or "ENVIO REALIZADO" in t_up):
+    elif "NEQUI" in t_up and ("ENVÍO REALIZADO" in t_up or "ENVIO REALIZADO" in t_up or "NÚMERO NEQUI" in t_up or "NUMERO NEQUI" in t_up):
         res["canal"] = "Nequi"
+    elif "DAVIPLATA" in t_up:
+        res["canal"] = "Daviplata"
     elif "TRANSFERISTE" in t_up:
         res["canal"] = "Bancolombia (Historial)"
     elif "TRANSFERENCIA EXITOSA" in t_up:
@@ -1152,6 +1456,7 @@ def analizar_comprobante_transferencia(image_bytes):
 
     patrones_valor = [
         r"Valor\s+de\s+la\s+transferencia\s*[\n\r\s]*\$?\s*([\d\.,]+)",
+        r"Valor\s+enviado\s*[\n\r\s]*\$?\s*([\d\.,]+)",
         r"Cu[áa]nto\??\s*[\n\r\s]*\$?\s*([\d\.,]+)",
         r"Transferiste\s*[\n\r\s]*[\-\$\s]*([\d\.,]+)",
         r"\$\s*([\d]{1,3}(?:\.\d{3})+(?:,\d{2})?)"
@@ -1164,22 +1469,143 @@ def analizar_comprobante_transferencia(image_bytes):
                 res["valor"] = val
                 break
 
-    m_ref = re.search(r"(?:Comprobante\s*No\.?|Referencia)\s*[:\.\n\r\s]*([A-Z0-9]{5,20})", texto, re.IGNORECASE)
+    m_ref = re.search(r"(?:Comprobante\s*No\.?|N[úu]mero\s+de\s+comprobante|Referencia)\s*[:\.\n\r\s]*([A-Z0-9]{5,20})", texto, re.IGNORECASE)
     if m_ref:
         res["referencia"] = m_ref.group(1).strip()
 
     m_f_larga = re.search(r"(\d{1,2})\s+de\s+([a-zA-Z]+)\s+de\s+(\d{4})", texto, re.IGNORECASE)
     m_f_corta = re.search(r"(\d{1,2})\s+([a-zA-Z]{3})\s+(\d{4})", texto, re.IGNORECASE)
+    m_f_iso = re.search(r"(\d{4})[/\-](\d{2})[/\-](\d{2})", texto)
+    m_f_dmy = re.search(r"\b(\d{2})/(\d{2})/(\d{4})\b", texto)
     if m_f_larga and m_f_larga.group(2).upper() in MESES_ES:
         res["fecha"] = f"{m_f_larga.group(3)}-{MESES_ES[m_f_larga.group(2).upper()]}-{int(m_f_larga.group(1)):02d}"
     elif m_f_corta and m_f_corta.group(2).upper() in MESES_ES:
         res["fecha"] = f"{m_f_corta.group(3)}-{MESES_ES[m_f_corta.group(2).upper()]}-{int(m_f_corta.group(1)):02d}"
+    elif m_f_iso:
+        res["fecha"] = f"{m_f_iso.group(1)}-{m_f_iso.group(2)}-{m_f_iso.group(3)}"
+    elif m_f_dmy:
+        res["fecha"] = f"{m_f_dmy.group(3)}-{m_f_dmy.group(2)}-{m_f_dmy.group(1)}"
+
+    m_dest = re.search(r"(?:^|\n)\s*(?:Para|Destinatario)\s*[:\n\r\s]+([^\n\r]{2,55})", texto, re.IGNORECASE)
+    if m_dest:
+        res["destinatario_texto"] = re.sub(r"\s+", " ", m_dest.group(1)).strip()
+
+    # Excluir tokens que correspondan a la referencia o al monto extraído para evitar falsos positivos
+    exclusiones = set()
+    if res["referencia"]:
+        ref_dig = re.sub(r"\D", "", res["referencia"])
+        exclusiones.add(res["referencia"].upper())
+        if ref_dig:
+            exclusiones.add(ref_dig)
+            exclusiones.add(ref_dig.lstrip("0"))
+    if res["valor"] > 0:
+        exclusiones.add(str(res["valor"]))
+        exclusiones.add(str(res["valor"]) + "00")
+
+    def _limpiar_candidatos(fragmento):
+        encontrados = []
+        for m_arr in re.finditer(r"@[A-Za-z0-9._-]{3,30}", fragmento):
+            tk = m_arr.group(0).upper()
+            if tk not in encontrados:
+                encontrados.append(tk)
+        # Bancolombia XXX-XXXXXX-XX / Nequi 3XX XXX XXXX / cuentas 7-16 dígitos
+        for m_num in re.finditer(r"(?<!\d)(\d[\d\s\-]{5,22}\d)(?!\d)", fragmento):
+            raw_s = m_num.group(1).strip()
+            # Evitar fechas tipo 2026-12-25 o 25-12-2026
+            if re.match(r"^\d{4}[\-/]\d{2}[\-/]\d{2}$", raw_s) or re.match(r"^\d{2}[\-/]\d{2}[\-/]\d{4}$", raw_s):
+                continue
+            dig = re.sub(r"\D", "", raw_s)
+            if 7 <= len(dig) <= 16 and dig not in exclusiones and dig.lstrip("0") not in exclusiones:
+                if dig not in encontrados:
+                    encontrados.append(dig)
+        for m_alf in re.finditer(r"\b([A-Za-z0-9]{6,20})\b", fragmento):
+            cand = m_alf.group(1).upper()
+            if cand in exclusiones or cand in _PALABRAS_RUIDO_CUENTA:
+                continue
+            if re.search(r"[A-Z]", cand) and re.search(r"\d", cand):
+                if cand not in encontrados:
+                    encontrados.append(cand)
+        return encontrados
+
+    # 1. Tokens prioritarios cerca de etiquetas de destino (Nequi, Cuenta destino, Llave, Para)
+    pat_destino = re.compile(
+        r"(?:N[úu]mero\s+Nequi|Cuenta\s+(?:destino|de\s+ahorros|corriente)?|Producto\s+destino|"
+        r"N[úu]mero\s+de\s+cuenta|Llave|A\s+la\s+cuenta|Daviplata\s+destino|Destino)\s*[:\.\n\r\s]{0,12}([^\n\r]{5,45})",
+        re.IGNORECASE
+    )
+    prio = []
+    for m_d in pat_destino.finditer(texto):
+        for tk in _limpiar_candidatos(m_d.group(1)):
+            if tk not in prio:
+                prio.append(tk)
+
+    # 2. Todos los candidatos del comprobante
+    todas = list(prio)
+    for tk in _limpiar_candidatos(texto):
+        if tk not in todas:
+            todas.append(tk)
+
+    res["cuentas_prioritarias"] = prio
+    res["cuentas_todas"] = todas
 
     m_cel = re.search(r"\b(3\d{2}[\s\-]?\d{3}[\s\-]?\d{4})\b", texto)
     if m_cel:
         res["celular_detectado"] = re.sub(r"\D", "", m_cel.group(1))
+    else:
+        for tk in prio + todas:
+            dig = re.sub(r"\D", "", tk)
+            if len(dig) == 10 and dig.startswith("3"):
+                res["celular_detectado"] = dig
+                break
 
     return res
+
+@st.cache_data(ttl=600, show_spinner=False)
+def analizar_comprobante_transferencia(image_bytes):
+    pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    gray = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2GRAY)
+    texto = pytesseract.image_to_string(gray, lang="spa+eng", config="--psm 6")
+    return _parsear_texto_transferencia(texto)
+
+@st.cache_data(ttl=600, show_spinner=False)
+def analizar_comprobante_transferencia_pdf(pdf_bytes):
+    """Extrae datos y cuenta/llave destino desde comprobantes de transferencia en PDF."""
+    textos = []
+    try:
+        import pypdf
+        reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        for page in reader.pages[:2]:
+            try:
+                t_lay = page.extract_text(extraction_mode="layout") or ""
+                if t_lay.strip():
+                    textos.append(t_lay)
+            except TypeError:
+                pass
+            t_pln = page.extract_text() or ""
+            if t_pln.strip():
+                textos.append(t_pln)
+    except Exception:
+        pass
+    if not textos:
+        try:
+            import pdfplumber
+            with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+                for page in pdf.pages[:2]:
+                    t_pl = page.extract_text() or ""
+                    if t_pl.strip():
+                        textos.append(t_pl)
+        except Exception:
+            pass
+    if textos:
+        res = _parsear_texto_transferencia("\n".join(textos))
+        res["canal"] = f"{res['canal']} (PDF)" if "PDF" not in res["canal"] else res["canal"]
+        return res
+    prev = renderizar_pdf_preview(pdf_bytes, scale=2.0)
+    if prev:
+        res = analizar_comprobante_transferencia(prev)
+        res["canal"] = f"{res['canal']} (PDF)" if "PDF" not in res["canal"] else res["canal"]
+        return res
+    return _parsear_texto_transferencia("")
 
 # ==============================================================================
 # CÁLCULO DINÁMICO DE LIQUIDACIÓN QUINCENAL Y KPIs
@@ -1197,6 +1623,7 @@ def calcular_liquidacion_dinamica(quincena_sel, df_users, df_rec, df_con, df_sal
     mens_todos = idx_u["mens_todos"]
 
     consig_por_usr = {}
+    reint_por_usr = {}
     if not df_con.empty and "QUINCENA" in df_con.columns:
         df_c_q = df_con[df_con["QUINCENA"].astype(str).str.strip() == quincena_sel]
         for _, r in df_c_q.iterrows():
@@ -1205,7 +1632,11 @@ def calcular_liquidacion_dinamica(quincena_sel, df_users, df_rec, df_con, df_sal
                 permitir_principal_compartida=False
             )
             if owner:
-                consig_por_usr[owner] = consig_por_usr.get(owner, 0) + a_numero(r.get("VALOR_CONSIGNADO", 0))
+                val_c = a_numero(r.get("VALOR_CONSIGNADO", 0))
+                if es_movimiento_reintegro(r):
+                    reint_por_usr[owner] = reint_por_usr.get(owner, 0) + abs(val_c)
+                else:
+                    consig_por_usr[owner] = consig_por_usr.get(owner, 0) + val_c
 
     gasto_por_usr = {}
     if not df_rec.empty and "QUINCENA" in df_rec.columns:
@@ -1243,18 +1674,20 @@ def calcular_liquidacion_dinamica(quincena_sel, df_users, df_rec, df_con, df_sal
         est_usr = str(m.get("ESTADO", "ACTIVO")).upper().strip()
 
         consig = consig_por_usr.get(usr, 0)
+        reintegro = reint_por_usr.get(usr, 0)
         gasto = gasto_por_usr.get(usr, 0)
         fav_ant = fav_por_usr.get(usr, 0)
         neg_ant = neg_por_usr.get(usr, 0)
 
         # Incluir usuarios INACTIVO únicamente en quincenas donde tuvieron movimientos o saldos
-        tiene_mov = (consig != 0) or (gasto != 0) or (fav_ant != 0) or (neg_ant != 0)
+        tiene_mov = (consig != 0) or (reintegro != 0) or (gasto != 0) or (fav_ant != 0) or (neg_ant != 0)
         if est_usr != "ACTIVO" and not tiene_mov:
             continue
 
-        disponible = consig + fav_ant
+        base_recibida = consig + fav_ant
+        disponible = base_recibida - reintegro
         pend_legalizar = max(0, disponible - gasto)
-        pct_legalizado = (gasto / disponible * 100) if disponible > 0 else 0.0
+        pct_legalizado = ((gasto + reintegro) / base_recibida * 100) if base_recibida > 0 else 0.0
         neto = disponible - gasto - neg_ant
         estado = "SALDO A FAVOR" if neto > 0 else ("SALDO EN CONTRA (PAGAR)" if neto < 0 else "A PAZ Y SALVO")
 
@@ -1265,6 +1698,7 @@ def calcular_liquidacion_dinamica(quincena_sel, df_users, df_rec, df_con, df_sal
             "FLOTA": tipo,
             "ESTADO_USUARIO": est_usr,
             "CONSIGNADO": consig,
+            "REINTEGROS": reintegro,
             "PARQUEADERO": gasto,
             "PEND_LEGALIZAR": pend_legalizar,
             "%_LEGALIZADO": pct_legalizado,
@@ -1452,29 +1886,43 @@ def dialogo_confirmar_recibo(info, img_bytes, user, mensajero_destino=None, es_c
         st.rerun()
 
 
-@st.dialog("Confirmar Pago y Archivo de Soporte")
+@st.dialog("Confirmar Movimiento y Archivo de Soporte")
 def dialogo_confirmar_pago(info, img_bytes, user):
-    st.write("Verifica los datos del pago antes de guardar:")
-    st.markdown(
-        f"- **Mensajero:** {info['sel_mens_b']} (`{info['placa_m']}` · Usu: `{info.get('usr_m', '')}`)\n"
-        f"- **Valor Transferido:** **${info['val_tr']:,.0f}**\n"
-        f"- **Fecha:** {info['f_tr'].strftime('%Y-%m-%d')}\n"
-        f"- **Referencia:** `{info['ref_tr'] or 'N/A'}`\n"
-        f"- **Vinculado a:** `{info['id_reg_rel_str']}`"
-    )
+    es_reintegro = bool(info.get("es_reintegro", False))
+    tipo_txt = "REINTEGRO (devolución a SERGEM)" if es_reintegro else info.get("tipo_mov_col", "CONSIGNACION")
+
+    st.write("Verifica los datos antes de guardar:")
+    if es_reintegro:
+        st.markdown(
+            f"- **Tipo de movimiento:** **`REINTEGRO / DEVOLUCIÓN A SERGEM`**\n"
+            f"- **Mensajero que devuelve:** {info['sel_mens_b']} (`{info['placa_m']}` · Usu: `{info.get('usr_m', '')}`)\n"
+            f"- **Valor Reintegrado:** **-${info['val_tr']:,.0f}** *(se descuenta de su saldo a legalizar)*\n"
+            f"- **Fecha:** {info['f_tr'].strftime('%Y-%m-%d')}\n"
+            f"- **Referencia:** `{info['ref_tr'] or 'N/A (Efectivo)'}`\n"
+            f"- **Descontar de anticipos abiertos:** `{'SÍ' if info.get('descontar_anticipos', True) else 'NO'}`"
+        )
+    else:
+        st.markdown(
+            f"- **Tipo de movimiento:** `{tipo_txt}`\n"
+            f"- **Mensajero:** {info['sel_mens_b']} (`{info['placa_m']}` · Usu: `{info.get('usr_m', '')}`)\n"
+            f"- **Valor Transferido:** **${info['val_tr']:,.0f}**\n"
+            f"- **Fecha:** {info['f_tr'].strftime('%Y-%m-%d')}\n"
+            f"- **Referencia:** `{info['ref_tr'] or 'N/A'}`\n"
+            f"- **Vinculado a:** `{info['id_reg_rel_str']}`"
+        )
     c1, c2 = st.columns(2)
     if c2.button("❌ Cancelar", use_container_width=True, disabled=st.session_state.procesando_pago):
         st.rerun()
 
     if c1.button(
-        "✅ Sí, Confirmar Pago",
+        "✅ Sí, Registrar Reintegro" if es_reintegro else "✅ Sí, Confirmar Pago",
         type="primary",
         use_container_width=True,
         disabled=st.session_state.procesando_pago
     ):
         st.session_state.procesando_pago = True
         try:
-            with st.spinner("Validando referencia y archivando soporte..."):
+            with st.spinner("Validando referencia y guardando movimiento..."):
                 df_con_fresh = cargar_hoja_sin_cache("CONSIGNACIONES")
                 ref_tr = info["ref_tr"]
                 dup_ref = False
@@ -1488,48 +1936,96 @@ def dialogo_confirmar_pago(info, img_bytes, user):
                     return
 
                 id_pago = str(uuid.uuid4())[:8].upper()
-                ext = info["nombre_orig"].split(".")[-1].lower() if "." in info["nombre_orig"] else "jpg"
-                nuevo_nom = f"PAGO_{info['f_tr'].strftime('%Y%m%d')}_{info['placa_m']}_{info['val_tr']}_{id_pago}.{ext}"
+                id_archivado = ""
+                if img_bytes is not None:
+                    ext = info["nombre_orig"].split(".")[-1].lower() if "." in info["nombre_orig"] else "jpg"
+                    prefijo = "REINT" if es_reintegro else "PAGO"
+                    nuevo_nom = f"{prefijo}_{info['f_tr'].strftime('%Y%m%d')}_{info['placa_m']}_{info['val_tr']}_{id_pago}.{ext}"
 
-                if info["file_id_buzon"]:
-                    id_archivado = mover_archivo_de_buzon(info["file_id_buzon"], nuevo_nom)
-                else:
-                    mime = "application/pdf" if ext == "pdf" else f"image/{'jpeg' if ext in ['jpg', 'jpeg'] else ext}"
-                    id_archivado = subir_soporte_drive(img_bytes, nuevo_nom, tipo="transferencia", mime_type=mime)
+                    if info["file_id_buzon"]:
+                        id_archivado = mover_archivo_de_buzon(info["file_id_buzon"], nuevo_nom)
+                    else:
+                        mime = "application/pdf" if ext == "pdf" else f"image/{'jpeg' if ext in ['jpg', 'jpeg'] else ext}"
+                        tipo_drive = "reintegro" if es_reintegro else "transferencia"
+                        id_archivado = subir_soporte_drive(img_bytes, nuevo_nom, tipo=tipo_drive, mime_type=mime)
 
                 obs_final = info["obs_tr"] if (not ref_tr or ref_tr in info["obs_tr"]) else f"{info['obs_tr']} | Ref: {ref_tr}"
-                agregar_fila_sheet("CONSIGNACIONES", [
-                    id_pago,
-                    info["f_tr"].strftime("%Y-%m-%d"),
-                    obtener_quincena(info["f_tr"]),
-                    info["sel_mens_b"],
-                    info["placa_m"],
-                    int(info["val_tr"]),
-                    id_archivado,
-                    obs_final,
-                    info["id_reg_rel_str"],
-                    str(info.get("usr_m", "")).upper().strip()
-                ])
 
-                for rid in info["ids_rel"]:
-                    marcar_recibo_pagado(rid, id_archivado)
+                if es_reintegro:
+                    res_reint = registrar_reintegro_backend({
+                        "id_pago": id_pago,
+                        "fecha": info["f_tr"].strftime("%Y-%m-%d"),
+                        "quincena": obtener_quincena(info["f_tr"]),
+                        "mensajero": info["sel_mens_b"],
+                        "usuario_titular": str(info.get("usr_m", "")).upper().strip(),
+                        "placa": info["placa_m"],
+                        "valor": int(info["val_tr"]),
+                        "link_comprobante": id_archivado,
+                        "referencia": ref_tr,
+                        "observaciones": obs_final,
+                        "descontar_anticipos": bool(info.get("descontar_anticipos", True)),
+                        "id_pago_origen": str(info.get("id_pago_origen", "")).strip(),
+                        "usuario": user["USUARIO"],
+                        "rol": user["ROL"],
+                    })
+                    if not res_reint.get("ok"):
+                        st.error(
+                            f"No se pudo registrar el reintegro: {res_reint.get('error', 'Error desconocido')}. "
+                            "Si dice 'Acción POST no reconocida', publica la nueva versión de `Código.gs`."
+                        )
+                        st.session_state.procesando_pago = False
+                        return
 
-                origen_log = "PAGO_BUZON" if info["file_id_buzon"] else "PAGO_MANUAL"
-                registrar_log(user["USUARIO"], user["ROL"], origen_log, f"Pago {id_pago} | {info['sel_mens_b']} (Usu: {info.get('usr_m', '')}) | ${info['val_tr']:,} | Ref: {ref_tr} | Vinculado: {info['id_reg_rel_str']}", async_bg=True)
+                    msg_wa = (
+                        f"Hola {info['sel_mens_b']}, desde SERGEM te confirmamos la recepción del reintegro por valor de "
+                        f"${info['val_tr']:,.0f} (Comprobante: {ref_tr or id_pago}) correspondiente a devolución de saldo de parqueaderos.\n\n"
+                        f"Tu estado de cuenta ya quedó actualizado en la app de Parqueaderos SERGEM."
+                    )
+                    aj = res_reint.get("anticipos_ajustados", [])
+                    etq_res = f"Reintegro de {info['sel_mens_b']} por ${info['val_tr']:,.0f}"
+                    if aj:
+                        etq_res += f" (descontado de: {', '.join(aj)})"
+                    st.session_state.ultimo_whatsapp = {
+                        "nombre": info["sel_mens_b"],
+                        "titulo": f"✅ {etq_res}",
+                        "url": generar_link_whatsapp(info["cel_m"], msg_wa)
+                    }
+                else:
+                    agregar_fila_sheet("CONSIGNACIONES", [
+                        id_pago,
+                        info["f_tr"].strftime("%Y-%m-%d"),
+                        obtener_quincena(info["f_tr"]),
+                        info["sel_mens_b"],
+                        info["placa_m"],
+                        int(info["val_tr"]),
+                        id_archivado,
+                        obs_final,
+                        info["id_reg_rel_str"],
+                        str(info.get("usr_m", "")).upper().strip(),
+                        tipo_txt
+                    ])
 
-                msg_wa = (
-                    f"Hola {info['sel_mens_b']}, desde SERGEM te confirmamos la transferencia por valor de "
-                    f"${info['val_tr']:,.0f} (Comprobante: {ref_tr or id_pago}) correspondiente {info['detalle_wa']}.\n\n"
-                    f"Ya puedes consultar y descargar tu comprobante ingresando a tu cuenta en la app de Parqueaderos SERGEM."
-                )
-                st.session_state.ultimo_whatsapp = {
-                    "nombre": info["sel_mens_b"],
-                    "url": generar_link_whatsapp(info["cel_m"], msg_wa)
-                }
+                    for rid in info["ids_rel"]:
+                        marcar_recibo_pagado(rid, id_archivado)
+
+                    origen_log = "PAGO_BUZON" if info["file_id_buzon"] else "PAGO_MANUAL"
+                    registrar_log(user["USUARIO"], user["ROL"], origen_log, f"Pago {id_pago} | {info['sel_mens_b']} (Usu: {info.get('usr_m', '')}) | ${info['val_tr']:,} | Ref: {ref_tr} | Vinculado: {info['id_reg_rel_str']}", async_bg=True)
+
+                    msg_wa = (
+                        f"Hola {info['sel_mens_b']}, desde SERGEM te confirmamos la transferencia por valor de "
+                        f"${info['val_tr']:,.0f} (Comprobante: {ref_tr or id_pago}) correspondiente {info['detalle_wa']}.\n\n"
+                        f"Ya puedes consultar y descargar tu comprobante ingresando a tu cuenta en la app de Parqueaderos SERGEM."
+                    )
+                    st.session_state.ultimo_whatsapp = {
+                        "nombre": info["sel_mens_b"],
+                        "titulo": f"✅ Pago procesado para {info['sel_mens_b']}",
+                        "url": generar_link_whatsapp(info["cel_m"], msg_wa)
+                    }
+
                 st.session_state.pago_key += 1
                 st.cache_data.clear()
         except Exception as e:
-            st.error(f"Error guardando pago: {e}")
+            st.error(f"Error guardando movimiento: {e}")
             st.session_state.procesando_pago = False
             return
 
@@ -1642,6 +2138,7 @@ def render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log):
         )
 
     total_consig = int(df_liq["CONSIGNADO"].sum()) if not df_liq.empty else 0
+    total_reint = int(df_liq["REINTEGROS"].sum()) if (not df_liq.empty and "REINTEGROS" in df_liq.columns) else 0
     total_gasto = int(df_liq["PARQUEADERO"].sum()) if not df_liq.empty else 0
     pend_legalizar = int(df_liq["PEND_LEGALIZAR"].sum()) if not df_liq.empty else 0
     saldo_fav_ant_tot = int(df_liq["SALDO_FAV_ANT"].sum()) if not df_liq.empty else 0
@@ -1649,11 +2146,12 @@ def render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log):
     reembolso_mensajeros = int(abs(df_liq[df_liq["SALDO_FINAL"] < 0]["SALDO_FINAL"].sum())) if not df_liq.empty else 0
     saldo_neto_flota = cartera_favor - reembolso_mensajeros
 
-    st.markdown("**1. Ejecución de la Quincena (Consignado vs. Legalización)**")
-    k1, k2, k3 = st.columns(3)
+    st.markdown("**1. Ejecución de la Quincena (Consignado vs. Legalización y Reintegros)**")
+    k1, k2, k3, k4 = st.columns(4)
     k1.metric("🏦 Consignado en Quincena", f"${total_consig:,.0f}")
-    k2.metric("💰 Gastado Aprobado", f"${total_gasto:,.0f}")
-    k3.metric("⏳ Pendiente por Legalizar", f"${pend_legalizar:,.0f}")
+    k2.metric("↩️ Reintegros (Devuelto)", f"${total_reint:,.0f}")
+    k3.metric("💰 Gastado Aprobado", f"${total_gasto:,.0f}")
+    k4.metric("⏳ Pendiente por Legalizar", f"${pend_legalizar:,.0f}")
 
     st.markdown("<br>", unsafe_allow_html=True)
     st.markdown("**2. Desglose de Saldos y Cierre de Cartera**")
@@ -1707,14 +2205,10 @@ def render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log):
     st.markdown("**🚐 Comparativo por Tipo de Flota (Carry Van vs. Motos)**")
     df_liq_full = calcular_liquidacion_dinamica(q_sel, df_users, df_rec, df_con, df_saldos)
     if not df_liq_full.empty:
-        res_flota = df_liq_full.groupby("FLOTA")[["CONSIGNADO", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FINAL"]].sum().reset_index()
+        cols_fl_ui = [c for c in ["CONSIGNADO", "REINTEGROS", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FINAL"] if c in df_liq_full.columns]
+        res_flota = df_liq_full.groupby("FLOTA")[cols_fl_ui].sum().reset_index()
         st.dataframe(
-            res_flota.style.format({
-                "CONSIGNADO": "${:,.0f}",
-                "PARQUEADERO": "${:,.0f}",
-                "PEND_LEGALIZAR": "${:,.0f}",
-                "SALDO_FINAL": "${:,.0f}"
-            }),
+            res_flota.style.format({c: "${:,.0f}" for c in cols_fl_ui}),
             use_container_width=True,
             hide_index=True
         )
@@ -1757,6 +2251,7 @@ def render_liquidacion_y_matriz(df_users, df_rec, df_con, df_saldos, df_log):
         if solo_con_mov:
             df_liq_f = df_liq_f[
                 (df_liq_f["CONSIGNADO"] != 0) |
+                (df_liq_f["REINTEGROS"] != 0) |
                 (df_liq_f["PARQUEADERO"] != 0) |
                 (df_liq_f["SALDO_FAV_ANT"] != 0) |
                 (df_liq_f["SALDO_NEG_ANT"] != 0)
@@ -1788,7 +2283,7 @@ def render_liquidacion_y_matriz(df_users, df_rec, df_con, df_saldos, df_log):
 
     with sub1:
         if not df_liq_f.empty:
-            cols_mon = ["CONSIGNADO", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FAV_ANT", "DISPONIBLE", "SALDO_NEG_ANT", "SALDO_FINAL"]
+            cols_mon = ["CONSIGNADO", "REINTEGROS", "PARQUEADERO", "PEND_LEGALIZAR", "SALDO_FAV_ANT", "DISPONIBLE", "SALDO_NEG_ANT", "SALDO_FINAL"]
             formato_cols = {c: "${:,.0f}" for c in cols_mon}
             formato_cols["%_LEGALIZADO"] = "{:.1f}%"
             styler = (
@@ -2065,6 +2560,7 @@ def vista_mensajero(user):
         usr_u = str(user["USUARIO"]).upper().strip()
 
         total_consig_u = 0
+        total_reint_u = 0
         if not df_con.empty:
             mask_c_u = [
                 resolver_owner_movimiento(
@@ -2074,7 +2570,13 @@ def vista_mensajero(user):
                 for _, r in df_con.iterrows()
             ]
             mis_pagos = df_con[mask_c_u]
-            total_consig_u = sum(a_numero(v) for v in mis_pagos["VALOR_CONSIGNADO"]) if not mis_pagos.empty else 0
+            if not mis_pagos.empty:
+                for _, rp in mis_pagos.iterrows():
+                    vp = a_numero(rp.get("VALOR_CONSIGNADO", 0))
+                    if es_movimiento_reintegro(rp):
+                        total_reint_u += abs(vp)
+                    else:
+                        total_consig_u += vp
         else:
             mis_pagos = pd.DataFrame()
 
@@ -2091,16 +2593,17 @@ def vista_mensajero(user):
             mis_rec_ap = df_rec_m[mask_r_u]
             total_legalizado_u = sum(a_numero(v) for v in mis_rec_ap["VALOR"]) if not mis_rec_ap.empty else 0
 
-        pend_legalizar_u = max(0, total_consig_u - total_legalizado_u)
+        pend_legalizar_u = max(0, total_consig_u - total_reint_u - total_legalizado_u)
 
-        m_c1, m_c2, m_c3 = st.columns(3)
+        m_c1, m_c2, m_c3, m_c4 = st.columns(4)
         m_c1.metric("🏦 Total Consignado", f"${total_consig_u:,.0f}")
-        m_c2.metric("✅ Legalizado (Aprobado)", f"${total_legalizado_u:,.0f}")
-        m_c3.metric("⏳ Pendiente por Legalizar", f"${pend_legalizar_u:,.0f}")
+        m_c2.metric("↩️ Reintegros Devueltos", f"${total_reint_u:,.0f}")
+        m_c3.metric("✅ Legalizado (Aprobado)", f"${total_legalizado_u:,.0f}")
+        m_c4.metric("⏳ Pendiente por Legalizar", f"${pend_legalizar_u:,.0f}")
         st.markdown("<br>", unsafe_allow_html=True)
 
         if not mis_pagos.empty:
-            cols_c = [c for c in ["ID_PAGO", "FECHA_CONSIGNACION", "QUINCENA", "VALOR_CONSIGNADO", "ID_REGISTRO_RELACIONADO", "OBSERVACIONES"] if c in mis_pagos.columns]
+            cols_c = [c for c in ["ID_PAGO", "FECHA_CONSIGNACION", "QUINCENA", "TIPO_MOVIMIENTO", "VALOR_CONSIGNADO", "ID_REGISTRO_RELACIONADO", "OBSERVACIONES"] if c in mis_pagos.columns]
             st.dataframe(mis_pagos[cols_c], use_container_width=True, hide_index=True)
 
             c1, c2 = st.columns([2, 1])
@@ -2247,7 +2750,7 @@ def vista_admin(user):
         with st.container(border=True):
             cw1, cw2 = st.columns([4, 1])
             with cw1:
-                st.success(f"✅ Pago procesado para **{wa['nombre']}**.")
+                st.success(wa.get("titulo") or f"✅ Pago procesado para **{wa['nombre']}**.")
                 if wa["url"]:
                     st.markdown(
                         f'<a href="{wa["url"]}" target="_blank" class="whatsapp-btn">📲 Notificar por WhatsApp a {wa["nombre"]}</a>',
@@ -2325,8 +2828,12 @@ def vista_admin(user):
         st.markdown("---")
 
         origen = st.radio(
-            "¿De dónde deseas tomar el comprobante de transferencia?",
-            ["📥 Desde Buzón de Drive", "📤 Subir comprobante manualmente"],
+            "¿De dónde deseas tomar el comprobante?",
+            [
+                "📥 Desde Buzón de Drive",
+                "📤 Subir comprobante manualmente",
+                "💵 Reintegro en efectivo (sin comprobante)"
+            ],
             horizontal=True
         )
 
@@ -2334,6 +2841,7 @@ def vista_admin(user):
         nombre_orig = ""
         es_pdf = False
         file_id_buzon = None
+        es_modo_efectivo = (origen == "💵 Reintegro en efectivo (sin comprobante)")
 
         if origen == "📥 Desde Buzón de Drive":
             archivos_buzon = listar_buzon_drive()
@@ -2345,16 +2853,16 @@ def vista_admin(user):
                 archivo_actual = archivos_buzon[idx_sel]
                 file_id_buzon = archivo_actual["id"]
                 nombre_orig = archivo_actual["nombre"]
-                es_pdf = "pdf" in archivo_actual.get("mime_type", "").lower()
+                es_pdf = "pdf" in archivo_actual.get("mime_type", "").lower() or nombre_orig.lower().endswith(".pdf")
 
                 with st.spinner("Cargando vista previa y leyendo comprobante con OCR..."):
                     res_file = obtener_archivo_privado(file_id_buzon)
                 if res_file.get("ok"):
                     img_bytes = base64.b64decode(res_file["base64"])
-        else:
+        elif origen == "📤 Subir comprobante manualmente":
             archivo_up = st.file_uploader(
-                "Sube el comprobante de transferencia (Imagen o PDF)",
-                type=["jpg", "jpeg", "png", "pdf"],
+                "Sube el comprobante de transferencia o reintegro (Imagen o PDF)",
+                type=["jpg", "jpeg", "png", "webp", "pdf"],
                 key=f"up_pago_{st.session_state.pago_key}"
             )
             if archivo_up is not None:
@@ -2362,163 +2870,306 @@ def vista_admin(user):
                 nombre_orig = archivo_up.name
                 es_pdf = nombre_orig.lower().endswith(".pdf")
 
-        if img_bytes is not None:
-            datos_tr = (
-                {"valor": 0, "referencia": "", "fecha": hoy_colombia().strftime("%Y-%m-%d"), "canal": "Transferencia PDF", "celular_detectado": ""}
-                if es_pdf
-                else analizar_comprobante_transferencia(img_bytes)
-            )
+        if img_bytes is not None or es_modo_efectivo:
+            if es_modo_efectivo:
+                datos_tr = {
+                    "valor": 0,
+                    "referencia": "",
+                    "fecha": hoy_colombia().strftime("%Y-%m-%d"),
+                    "canal": "Efectivo",
+                    "celular_detectado": "",
+                    "destinatario_texto": "",
+                    "cuentas_prioritarias": [],
+                    "cuentas_todas": [],
+                }
+            elif es_pdf:
+                with st.spinner("Leyendo datos del comprobante PDF..."):
+                    datos_tr = analizar_comprobante_transferencia_pdf(img_bytes)
+            else:
+                datos_tr = analizar_comprobante_transferencia(img_bytes)
 
-            col_prev, col_form = st.columns([1, 1.3])
+            col_prev, col_form = st.columns([1, 1.35])
             with col_prev:
-                if es_pdf:
-                    st.info(f"📄 Documento PDF cargado: **{nombre_orig}**")
+                if es_modo_efectivo:
+                    st.info("💵 **Reintegro en efectivo**: no requiere imagen adjunta. Verifica el valor devuelto, la fecha y el mensajero.")
+                elif es_pdf:
+                    prev_tr_png = renderizar_pdf_preview(img_bytes)
+                    if prev_tr_png:
+                        st.image(prev_tr_png, caption=f"Vista previa PDF ({nombre_orig})", use_container_width=True)
+                    else:
+                        st.info(f"📄 Documento PDF cargado: **{nombre_orig}**")
                 else:
                     st.image(img_bytes, caption=f"Vista previa ({datos_tr['canal']})", use_container_width=True)
 
             with col_form:
-                if mensajeros.empty:
-                    st.warning("No hay mensajeros activos registrados en la hoja USUARIOS.")
+                k_suf = "EFEC" if es_modo_efectivo else (file_id_buzon or st.session_state.pago_key)
+                if idx_users["mens_todos"].empty:
+                    st.warning("No hay mensajeros válidos registrados en la hoja USUARIOS.")
                 else:
-
-                    mens_orden = mensajeros.sort_values("NOMBRE_COMPLETO").reset_index(drop=True)
-                    lista_usrs_p = [str(u).strip().upper() for u in mens_orden["USUARIO"].tolist()]
-                    mapa_etq_p = {
-                        str(r["USUARIO"]).strip().upper(): etiqueta_mensajero_select(r, idx_users["placas_compartidas"])
-                        for _, r in mens_orden.iterrows()
+                    # Detectar coincidencia con cuentas/celulares primero para poder sugerir Reintegro si apunta a ADMIN
+                    usrs_activos_lista = [str(u).strip().upper() for u in mensajeros["USUARIO"].tolist()] if not mensajeros.empty else []
+                    det_match = detectar_mensajero_comprobante(datos_tr, df_users, usrs_activos_lista) if not es_modo_efectivo else {
+                        "usr_match": None, "metodo": "", "token_match": "", "alerta": "",
+                        "detalle_alerta": "", "sugerir_reintegro": True, "motivo_reintegro": ""
                     }
-                    idx_mens = 0
-                    if datos_tr["celular_detectado"] and "CELULAR" in mens_orden.columns:
-                        cels_limpios = mens_orden["CELULAR"].astype(str).apply(lambda x: re.sub(r"\D", "", x)[-10:])
-                        match_c = mens_orden[cels_limpios == datos_tr["celular_detectado"][-10:]]
-                        if not match_c.empty:
-                            usr_match = str(match_c.iloc[0]["USUARIO"]).strip().upper()
-                            idx_mens = lista_usrs_p.index(usr_match)
-                            st.success(f"✅ Mensajero sugerido por celular: **{mapa_etq_p[usr_match]}**")
-                    else:
-                        st.info("Selecciona manualmente el mensajero mirando la vista previa.")
 
-                    k_suf = file_id_buzon or st.session_state.pago_key
-                    sel_usr_b = st.selectbox(
-                        "Mensajero destinatario",
-                        options=lista_usrs_p,
-                        index=idx_mens,
-                        format_func=lambda u: mapa_etq_p[u],
-                        key=f"pago_mens_{k_suf}"
-                    )
-                    m_info = mens_orden[mens_orden["USUARIO"].astype(str).str.strip().str.upper() == sel_usr_b].iloc[0]
-                    sel_mens_b = str(m_info["NOMBRE_COMPLETO"]).strip()
-                    usr_m = str(m_info["USUARIO"]).strip().upper()
-                    placa_m = str(m_info["PLACA_ASIGNADA"]).strip().upper()
-                    cel_m = m_info["CELULAR"] if "CELULAR" in m_info else ""
-
-                    if placa_m in idx_users["placas_compartidas"]:
-                        st.caption(f"ℹ️ Placa compartida **`{placa_m}`**: este pago quedará asignado exclusivamente al usuario **`{usr_m}`** ({sel_mens_b}).")
-
-                    opciones_vinc = []
-                    mapa_rec = {}
-                    if not df_rec.empty:
-                        est_pag_col = (
-                            df_rec["ESTADO_PAGO"].fillna("").replace("", "PENDIENTE").astype(str).str.upper().str.strip()
-                            if "ESTADO_PAGO" in df_rec.columns else pd.Series(["PENDIENTE"] * len(df_rec), index=df_rec.index)
-                        )
-                        mask_rec_m = [
-                            (resolver_owner_movimiento(
-                                r, idx_users, col_usr="USUARIO", col_nom="MENSAJERO", col_pla="PLACA_ASIGNADA",
-                                permitir_principal_compartida=False
-                            ) == usr_m) and
-                            (est_pag_col.loc[i_r] == "PENDIENTE")
-                            for i_r, r in df_rec.iterrows()
-                        ]
-                        rec_m = df_rec[mask_rec_m]
-                        for _, r in rec_m.iterrows():
-                            lbl = f"{r['ID_REGISTRO']} | {r['FECHA_RECIBO']} | {r['N_FACTURA']} | ${r['VALOR']}"
-                            opciones_vinc.append(lbl)
-                            mapa_rec[lbl] = r
-
-                    idx_tipo_def = 0 if opciones_vinc else 1
+                    opciones_tipo_mov = [
+                        "Pago de recibo(s) pendiente(s)",
+                        "Anticipo / Adelanto",
+                        "Reintegro / Devolución a SERGEM"
+                    ]
+                    idx_tipo_ini = 2 if (es_modo_efectivo or det_match.get("sugerir_reintegro")) else 0
                     tipo_mov = st.radio(
                         "Tipo de movimiento:",
-                        ["Pago de recibo(s) pendiente(s)", "Anticipo / Adelanto"],
-                        index=idx_tipo_def,
+                        opciones_tipo_mov,
+                        index=idx_tipo_ini,
                         horizontal=True,
-                        key=f"tipo_mov_{k_suf}_{usr_m}"
+                        key=f"tipo_mov_sel_{k_suf}"
+                    )
+                    es_reintegro = (tipo_mov == "Reintegro / Devolución a SERGEM")
+
+                    if det_match.get("sugerir_reintegro") and det_match.get("motivo_reintegro") and not es_modo_efectivo:
+                        st.info(f"↩️ Posible **Reintegro** detectado: {det_match['motivo_reintegro']}. Selecciona el mensajero que devolvió el dinero.")
+
+                    incluir_inactivos = st.checkbox(
+                        "Incluir mensajeros inactivos (para reintegros o cierres de retiro)",
+                        value=es_reintegro,
+                        key=f"inc_inact_{k_suf}_{'R' if es_reintegro else 'P'}"
                     )
 
-                    sel_vincs = []
-                    if tipo_mov == "Pago de recibo(s) pendiente(s)":
-                        if opciones_vinc:
-                            sel_vincs = st.multiselect(
-                                "Selecciona uno o varios recibos pendientes a cruzar:",
-                                options=opciones_vinc,
-                                default=opciones_vinc[:1],
-                                key=f"pago_vinc_{k_suf}_{usr_m}"
-                            )
-                            if sel_vincs:
-                                cols_prev = st.columns(min(len(sel_vincs), 3))
-                                for idx_pv, lbl_pv in enumerate(sel_vincs[:3]):
-                                    r_pv = mapa_rec[lbl_pv]
-                                    if cols_prev[idx_pv].button(
-                                        f"👁️ Ver Recibo {r_pv['N_FACTURA']}",
-                                        key=f"btn_pv_{k_suf}_{r_pv['ID_REGISTRO']}",
-                                        use_container_width=True
-                                    ):
-                                        mostrar_soporte_privado(
-                                            r_pv.get("LINK_FOTO_DRIVE", ""),
-                                            f"Recibo {r_pv['N_FACTURA']} | {r_pv['FECHA_RECIBO']} | ${r_pv['VALOR']}"
-                                        )
-                        else:
-                            st.info("ℹ️ Este mensajero no tiene recibos pendientes por pagar. El movimiento se registrará automáticamente como **ANTICIPO GENERAL**.")
+                    base_mens = idx_users["mens_todos"] if incluir_inactivos else mensajeros
+                    if base_mens.empty:
+                        st.warning("No hay mensajeros disponibles con ese filtro.")
                     else:
-                        st.info("ℹ️ Este movimiento se registrará como **ANTICIPO GENERAL** (adelanto a favor del mensajero).")
+                        mens_orden = base_mens.sort_values("NOMBRE_COMPLETO").reset_index(drop=True)
+                        lista_usrs_p = [str(u).strip().upper() for u in mens_orden["USUARIO"].tolist()]
+                        mapa_etq_p = {}
+                        for _, r_m in mens_orden.iterrows():
+                            u_key = str(r_m["USUARIO"]).strip().upper()
+                            lbl_base = etiqueta_mensajero_select(r_m, idx_users["placas_compartidas"])
+                            if str(r_m.get("ESTADO", "ACTIVO")).upper().strip() != "ACTIVO":
+                                lbl_base += " · INACTIVO"
+                            mapa_etq_p[u_key] = lbl_base
 
-                    c1, c2 = st.columns(2)
-                    val_tr = c1.number_input("Valor Transferido ($ COP)", min_value=0, step=500, value=int(datos_tr["valor"]), key=f"pago_val_{k_suf}")
-                    f_tr = c2.date_input("Fecha Transferencia", value=datetime.strptime(datos_tr["fecha"], "%Y-%m-%d").date(), key=f"pago_fec_{k_suf}")
-                    ref_tr = st.text_input("N° Comprobante / Referencia", value=datos_tr["referencia"], key=f"pago_ref_{k_suf}").strip()
-                    obs_tr = st.text_input("Observaciones", value=f"{datos_tr['canal']} Ref: {datos_tr['referencia']}" if datos_tr["referencia"] else datos_tr["canal"], key=f"pago_obs_{k_suf}")
+                        # En modo Pago/Anticipo, validar también contra la lista visible (incluye INACTIVO si se activó la casilla)
+                        usr_sugerido = None
+                        if not es_reintegro and not es_modo_efectivo:
+                            det_vis = detectar_mensajero_comprobante(datos_tr, df_users, lista_usrs_p)
+                            if det_vis["usr_match"] in lista_usrs_p:
+                                usr_sugerido = det_vis["usr_match"]
+                                st.success(
+                                    f"✅ Mensajero detectado por **{det_vis['metodo']}** "
+                                    f"(`{det_vis['token_match']}`): **{mapa_etq_p[usr_sugerido]}**"
+                                )
+                            elif det_vis["alerta"] == "ambiguo":
+                                st.warning(f"⚠️ {det_vis['detalle_alerta']}")
+                            elif det_vis["alerta"] == "inactivo":
+                                st.warning(f"⚠️ {det_vis['detalle_alerta']} Marca **Incluir mensajeros inactivos** si necesitas seleccionarlo.")
+                            elif not det_vis.get("sugerir_reintegro"):
+                                toks_leidos = datos_tr.get("cuentas_prioritarias") or datos_tr.get("cuentas_todas") or []
+                                if toks_leidos:
+                                    st.warning(
+                                        f"⚠️ No se encontró coincidencia en `CUENTA AHORROS/ NEQUI/ LLAVE` ni `CELULAR` "
+                                        f"para: `{', '.join(toks_leidos[:4])}`. Selecciónalo manualmente."
+                                    )
+                                else:
+                                    st.info("ℹ️ No se detectó cuenta/celular legible en el comprobante. Selecciona manualmente el mensajero.")
 
-                    if sel_vincs:
-                        total_recibos_sel = sum(limpiar_valor_cop(mapa_rec[lbl]["VALOR"]) for lbl in sel_vincs)
-                        dif = val_tr - total_recibos_sel
-                        if dif > 0:
-                            st.warning(f"⚠️ **Transferencia MAYOR a los recibos (${total_recibos_sel:,.0f}):** Excedente de **${dif:,.0f}** (Saldo a Favor).")
-                        elif dif < 0:
-                            st.error(f"⚠️ **Transferencia MENOR a los recibos (${total_recibos_sel:,.0f}):** Faltan **${abs(dif):,.0f}** (Saldo en Contra).")
+                        opciones_sel_usr = [""] + lista_usrs_p
+                        idx_mens = opciones_sel_usr.index(usr_sugerido) if usr_sugerido else 0
+                        etiqueta_sel = "Mensajero que devuelve el dinero (reintegro)" if es_reintegro else "Mensajero destinatario"
+                        sel_usr_b = st.selectbox(
+                            etiqueta_sel,
+                            options=opciones_sel_usr,
+                            index=idx_mens,
+                            format_func=lambda u: "— Selecciona un mensajero —" if u == "" else mapa_etq_p[u],
+                            key=f"pago_mens_{k_suf}_{'R' if es_reintegro else 'P'}_{'ALL' if incluir_inactivos else 'ACT'}"
+                        )
+
+                        sel_mens_b = ""
+                        usr_m = ""
+                        placa_m = ""
+                        cel_m = ""
+                        sel_vincs = []
+                        mapa_rec = {}
+                        descontar_anticipos = True
+                        id_pago_origen = ""
+
+                        if sel_usr_b == "":
+                            st.caption("Selecciona el mensajero en la lista antes de confirmar.")
                         else:
-                            st.success(f"✅ El valor transferido coincide exactamente con los recibos seleccionados (${total_recibos_sel:,.0f}).")
+                            m_info = mens_orden[mens_orden["USUARIO"].astype(str).str.strip().str.upper() == sel_usr_b].iloc[0]
+                            sel_mens_b = str(m_info["NOMBRE_COMPLETO"]).strip()
+                            usr_m = str(m_info["USUARIO"]).strip().upper()
+                            placa_m = str(m_info["PLACA_ASIGNADA"]).strip().upper()
+                            cel_m = m_info["CELULAR"] if "CELULAR" in m_info else ""
 
-                    if st.button("✅ Confirmar Pago y Archivar Soporte", type="primary", use_container_width=True):
-                        if val_tr <= 0:
-                            st.error("El valor transferido debe ser mayor a 0.")
-                        else:
-                            ids_rel = [lbl.split(" | ")[0] for lbl in sel_vincs]
-                            id_reg_rel_str = ", ".join(ids_rel) if ids_rel else "ANTICIPO_GENERAL"
-                            if sel_vincs:
-                                facs = ", ".join(str(mapa_rec[lbl]["N_FACTURA"]) for lbl in sel_vincs)
-                                detalle_wa = f"a los recibos ({facs})" if len(sel_vincs) > 1 else f"al recibo {facs}"
+                            if placa_m in idx_users["placas_compartidas"]:
+                                st.caption(f"ℹ️ Placa compartida **`{placa_m}`**: este movimiento quedará asignado exclusivamente al usuario **`{usr_m}`** ({sel_mens_b}).")
+
+                            if es_reintegro:
+                                # Mostrar saldo pendiente actual y anticipos abiertos del mensajero
+                                q_reint_preview = obtener_quincena(hoy_colombia())
+                                try:
+                                    q_reint_preview = obtener_quincena(datetime.strptime(datos_tr["fecha"], "%Y-%m-%d").date())
+                                except Exception:
+                                    pass
+                                liq_tmp = calcular_liquidacion_dinamica(q_reint_preview, df_users, df_rec, df_con, df_saldos)
+                                fila_liq_u = liq_tmp[liq_tmp["USUARIO"] == usr_m] if not liq_tmp.empty else pd.DataFrame()
+                                if not fila_liq_u.empty:
+                                    r_lu = fila_liq_u.iloc[0]
+                                    st.info(
+                                        f"📊 Estado en `{q_reint_preview}`: "
+                                        f"Consignado **${int(r_lu['CONSIGNADO']):,.0f}** · "
+                                        f"Reintegros **${int(r_lu['REINTEGROS']):,.0f}** · "
+                                        f"Recibos aprobados **${int(r_lu['PARQUEADERO']):,.0f}** · "
+                                        f"Pendiente por legalizar **${int(r_lu['PEND_LEGALIZAR']):,.0f}**"
+                                    )
+
+                                df_abiertos = obtener_saldos_disponibles_df(
+                                    df_con, placa=placa_m, usuario_titular=usr_m, idx_users=idx_users
+                                )
+                                if not df_abiertos.empty:
+                                    descontar_anticipos = st.checkbox(
+                                        "Descontar este reintegro de los anticipos/saldos a favor abiertos de este mensajero",
+                                        value=True,
+                                        key=f"reint_desc_{k_suf}_{usr_m}"
+                                    )
+                                    if descontar_anticipos:
+                                        opts_ori = ["AUTO"] + [str(x).strip() for x in df_abiertos["ID_PAGO"].tolist()]
+                                        mapa_ori = {"AUTO": "Automático (primer saldo disponible)"}
+                                        for _, s_r in df_abiertos.iterrows():
+                                            pid_s = str(s_r["ID_PAGO"]).strip()
+                                            mapa_ori[pid_s] = f"{pid_s} | {s_r.get('FECHA_CONSIGNACION', '')} | Disp: ${int(s_r['SALDO_DISPONIBLE']):,.0f} | {s_r.get('OBSERVACIONES', '')}"
+                                        sel_ori = st.selectbox(
+                                            "Anticipo/saldo origen (opcional):",
+                                            options=opts_ori,
+                                            format_func=lambda x: mapa_ori[x],
+                                            key=f"reint_ori_{k_suf}_{usr_m}"
+                                        )
+                                        id_pago_origen = "" if sel_ori == "AUTO" else sel_ori
+                                else:
+                                    descontar_anticipos = False
+                                    st.caption("ℹ️ No hay filas con `ANTICIPO_GENERAL` o `Saldo a favor` abierto; el reintegro se registrará directamente en negativo para dejar su liquidación en paz y salvo.")
+                            elif tipo_mov == "Pago de recibo(s) pendiente(s)":
+                                opciones_vinc = []
+                                if not df_rec.empty:
+                                    est_pag_col = (
+                                        df_rec["ESTADO_PAGO"].fillna("").replace("", "PENDIENTE").astype(str).str.upper().str.strip()
+                                        if "ESTADO_PAGO" in df_rec.columns else pd.Series(["PENDIENTE"] * len(df_rec), index=df_rec.index)
+                                    )
+                                    mask_rec_m = [
+                                        (resolver_owner_movimiento(
+                                            r, idx_users, col_usr="USUARIO", col_nom="MENSAJERO", col_pla="PLACA_ASIGNADA",
+                                            permitir_principal_compartida=False
+                                        ) == usr_m) and
+                                        (est_pag_col.loc[i_r] == "PENDIENTE")
+                                        for i_r, r in df_rec.iterrows()
+                                    ]
+                                    rec_m = df_rec[mask_rec_m]
+                                    for _, r in rec_m.iterrows():
+                                        lbl = f"{r['ID_REGISTRO']} | {r['FECHA_RECIBO']} | {r['N_FACTURA']} | ${r['VALOR']}"
+                                        opciones_vinc.append(lbl)
+                                        mapa_rec[lbl] = r
+
+                                if opciones_vinc:
+                                    sel_vincs = st.multiselect(
+                                        "Selecciona uno o varios recibos pendientes a cruzar:",
+                                        options=opciones_vinc,
+                                        default=opciones_vinc[:1],
+                                        key=f"pago_vinc_{k_suf}_{usr_m}"
+                                    )
+                                    if sel_vincs:
+                                        cols_prev = st.columns(min(len(sel_vincs), 3))
+                                        for idx_pv, lbl_pv in enumerate(sel_vincs[:3]):
+                                            r_pv = mapa_rec[lbl_pv]
+                                            if cols_prev[idx_pv].button(
+                                                f"👁️ Ver Recibo {r_pv['N_FACTURA']}",
+                                                key=f"btn_pv_{k_suf}_{r_pv['ID_REGISTRO']}",
+                                                use_container_width=True
+                                            ):
+                                                mostrar_soporte_privado(
+                                                    r_pv.get("LINK_FOTO_DRIVE", ""),
+                                                    f"Recibo {r_pv['N_FACTURA']} | {r_pv['FECHA_RECIBO']} | ${r_pv['VALOR']}"
+                                                )
+                                else:
+                                    st.info("ℹ️ Este mensajero no tiene recibos pendientes por pagar. El movimiento se registrará automáticamente como **ANTICIPO GENERAL**.")
                             else:
-                                detalle_wa = "a anticipo de parqueaderos"
+                                st.info("ℹ️ Este movimiento se registrará como **ANTICIPO GENERAL** (adelanto a favor del mensajero).")
 
-                            dialogo_confirmar_pago(
-                                {
-                                    "sel_mens_b": sel_mens_b,
-                                    "usr_m": usr_m,
-                                    "placa_m": placa_m,
-                                    "cel_m": cel_m,
-                                    "val_tr": int(val_tr),
-                                    "f_tr": f_tr,
-                                    "ref_tr": ref_tr,
-                                    "obs_tr": obs_tr,
-                                    "ids_rel": ids_rel,
-                                    "id_reg_rel_str": id_reg_rel_str,
-                                    "detalle_wa": detalle_wa,
-                                    "nombre_orig": nombre_orig,
-                                    "file_id_buzon": file_id_buzon,
-                                },
-                                img_bytes,
-                                user
-                            )
+                        c1, c2 = st.columns(2)
+                        lbl_val = "Valor Reintegrado ($ COP)" if es_reintegro else "Valor Transferido ($ COP)"
+                        lbl_fec = "Fecha Reintegro" if es_reintegro else "Fecha Transferencia"
+                        val_tr = c1.number_input(lbl_val, min_value=0, step=500, value=int(datos_tr["valor"]), key=f"pago_val_{k_suf}")
+                        try:
+                            fec_def_tr = datetime.strptime(datos_tr["fecha"], "%Y-%m-%d").date()
+                        except Exception:
+                            fec_def_tr = hoy_colombia()
+                        f_tr = c2.date_input(lbl_fec, value=fec_def_tr, key=f"pago_fec_{k_suf}")
+                        ref_tr = st.text_input("N° Comprobante / Referencia" + (" (opcional si fue efectivo)" if es_modo_efectivo else ""), value=datos_tr["referencia"], key=f"pago_ref_{k_suf}").strip()
+                        obs_default = (
+                            f"[REINTEGRO] {datos_tr['canal']}" + (f" Ref: {datos_tr['referencia']}" if datos_tr["referencia"] else "")
+                            + (f" | Destino: {datos_tr['destinatario_texto']}" if datos_tr.get("destinatario_texto") else "")
+                            if es_reintegro
+                            else (f"{datos_tr['canal']} Ref: {datos_tr['referencia']}" if datos_tr["referencia"] else datos_tr["canal"])
+                        )
+                        obs_tr = st.text_input("Observaciones", value=obs_default, key=f"pago_obs_{k_suf}_{'R' if es_reintegro else 'P'}")
+
+                        if (not es_reintegro) and sel_vincs:
+                            total_recibos_sel = sum(limpiar_valor_cop(mapa_rec[lbl]["VALOR"]) for lbl in sel_vincs)
+                            dif = val_tr - total_recibos_sel
+                            if dif > 0:
+                                st.warning(f"⚠️ **Transferencia MAYOR a los recibos (${total_recibos_sel:,.0f}):** Excedente de **${dif:,.0f}** (Saldo a Favor).")
+                            elif dif < 0:
+                                st.error(f"⚠️ **Transferencia MENOR a los recibos (${total_recibos_sel:,.0f}):** Faltan **${abs(dif):,.0f}** (Saldo en Contra).")
+                            else:
+                                st.success(f"✅ El valor transferido coincide exactamente con los recibos seleccionados (${total_recibos_sel:,.0f}).")
+
+                        txt_confirmar = "↩️ Registrar Reintegro" if es_reintegro else "✅ Confirmar Pago y Archivar Soporte"
+                        if st.button(txt_confirmar, type="primary", use_container_width=True):
+                            if not sel_usr_b:
+                                st.error("Selecciona primero el mensajero antes de guardar.")
+                            elif val_tr <= 0:
+                                st.error("El valor debe ser mayor a 0.")
+                            else:
+                                ids_rel = [lbl.split(" | ")[0] for lbl in sel_vincs]
+                                if es_reintegro:
+                                    id_reg_rel_str = "REINTEGRO_SALDO"
+                                    tipo_mov_col = "REINTEGRO"
+                                    detalle_wa = "a reintegro de saldo de parqueaderos"
+                                elif ids_rel:
+                                    id_reg_rel_str = ", ".join(ids_rel)
+                                    tipo_mov_col = "CONSIGNACION"
+                                    facs = ", ".join(str(mapa_rec[lbl]["N_FACTURA"]) for lbl in sel_vincs)
+                                    detalle_wa = f"a los recibos ({facs})" if len(sel_vincs) > 1 else f"al recibo {facs}"
+                                else:
+                                    id_reg_rel_str = "ANTICIPO_GENERAL"
+                                    tipo_mov_col = "ANTICIPO"
+                                    detalle_wa = "a anticipo de parqueaderos"
+
+                                dialogo_confirmar_pago(
+                                    {
+                                        "sel_mens_b": sel_mens_b,
+                                        "usr_m": usr_m,
+                                        "placa_m": placa_m,
+                                        "cel_m": cel_m,
+                                        "val_tr": int(val_tr),
+                                        "f_tr": f_tr,
+                                        "ref_tr": ref_tr,
+                                        "obs_tr": obs_tr,
+                                        "ids_rel": ids_rel,
+                                        "id_reg_rel_str": id_reg_rel_str,
+                                        "detalle_wa": detalle_wa,
+                                        "nombre_orig": nombre_orig,
+                                        "file_id_buzon": file_id_buzon,
+                                        "es_reintegro": es_reintegro,
+                                        "tipo_mov_col": tipo_mov_col,
+                                        "descontar_anticipos": descontar_anticipos,
+                                        "id_pago_origen": id_pago_origen,
+                                    },
+                                    img_bytes,
+                                    user
+                                )
 
     # --------------------------------------------------------------------------
     # TAB 3: SUBIR RECIBO MANUAL (CONTINGENCIA ADMIN)
