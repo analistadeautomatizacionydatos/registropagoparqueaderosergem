@@ -302,7 +302,7 @@ def obtener_archivo_privado(file_id):
     resp.raise_for_status()
     return resp.json()
 
-def subir_soporte_drive(file_bytes, filename, tipo="recibo", mime_type="image/jpeg", retornar_respuesta=False):
+def subir_soporte_drive(file_bytes, filename, tipo="recibo", mime_type="image/jpeg"):
     payload = {
         "accion": "subir_soporte",
         "tipo": tipo,
@@ -315,7 +315,7 @@ def subir_soporte_drive(file_bytes, filename, tipo="recibo", mime_type="image/jp
     res = resp.json()
     if not res.get("ok"):
         raise RuntimeError(res.get("error", "Error subiendo archivo"))
-    return res if retornar_respuesta else res.get("id", "")
+    return res.get("id", "")
 
 def mover_archivo_de_buzon(file_id, nuevo_nombre):
     payload = {
@@ -2067,8 +2067,6 @@ for key_def, val_def in [
     ("user", None),
     ("upload_key", 0),
     ("pago_key", 0),
-    ("buzon_upload_key", 0),
-    ("msg_buzon_subida", None),
     ("recibo_admin_key", 0),
     ("msg_exito_recibo", None),
     ("msg_exito_recibo_admin", None),
@@ -2863,16 +2861,6 @@ def vista_admin(user):
 
         archivos_buzon, err_buzon_tab = consultar_buzon_drive()
 
-        if st.session_state.msg_buzon_subida:
-            tipo_bz, txt_bz = st.session_state.msg_buzon_subida
-            if tipo_bz == "success":
-                st.success(txt_bz)
-            elif tipo_bz == "warning":
-                st.warning(txt_bz)
-            else:
-                st.error(txt_bz)
-            st.session_state.msg_buzon_subida = None
-
         c_bz_info, c_bz_btn = st.columns([3.2, 1])
         with c_bz_info:
             if err_buzon_tab:
@@ -2880,82 +2868,12 @@ def vista_admin(user):
             elif archivos_buzon:
                 st.success(f"📥 Hay **{len(archivos_buzon)}** comprobante(s) pendiente(s) en `Buzon_Transferencias`.")
             else:
-                st.info("📭 El buzón está vacío por ahora — ya dejamos lista la opción **📤 Subir comprobante manualmente**.")
+                st.info("📭 No hay comprobantes pendientes en `Buzon_Transferencias` por ahora.")
         with c_bz_btn:
             if st.button("🔄 Refrescar buzón", use_container_width=True, key="btn_refrescar_buzon"):
                 consultar_buzon_drive.clear()
                 obtener_archivo_privado.clear()
                 st.rerun()
-
-        with st.expander("📱 Enviar comprobante al Buzón (desde el celular, sin usar la app de Drive)", expanded=False):
-            st.caption(
-                "Úsalo si desde el celular no llegan las fotos al compartir desde Nequi: "
-                "elige una o varias capturas de la galería y se guardan directo en `Buzon_Transferencias` "
-                "usando la cuenta de SERGEM (sin consumir el espacio personal de Gmail)."
-            )
-            archivos_cel = st.file_uploader(
-                "Selecciona pantallazo(s) o PDF de transferencia / reintegro",
-                type=["jpg", "jpeg", "png", "webp", "pdf"],
-                accept_multiple_files=True,
-                key=f"up_buzon_cel_{st.session_state.buzon_upload_key}"
-            )
-            if archivos_cel:
-                if st.button("📥 Guardar en Buzon_Transferencias", type="primary", use_container_width=True, key="btn_guardar_buzon_cel"):
-                    subidos_ok = []
-                    errores_bz = []
-                    alerta_carpeta = ""
-                    ts_bz = ahora_colombia().strftime("%Y%m%d_%H%M%S")
-                    mime_map_bz = {
-                        "pdf": "application/pdf",
-                        "png": "image/png",
-                        "webp": "image/webp",
-                        "jpg": "image/jpeg",
-                        "jpeg": "image/jpeg",
-                    }
-                    with st.spinner("Subiendo comprobante(s) al Buzón de SERGEM..."):
-                        for idx_bz, arch_bz in enumerate(archivos_cel, start=1):
-                            raw_bz = arch_bz.getvalue()
-                            nom_ori_bz = getattr(arch_bz, "name", "comprobante.jpg") or "comprobante.jpg"
-                            ext_bz = nom_ori_bz.rsplit(".", 1)[-1].lower() if "." in nom_ori_bz else "jpg"
-                            mime_bz = mime_map_bz.get(ext_bz, "image/jpeg")
-                            base_limpia = re.sub(r"[^A-Za-z0-9._-]+", "_", nom_ori_bz.rsplit(".", 1)[0]).strip("_")
-                            if not base_limpia or base_limpia.lower() in {"file", "image", "img", "comprobante"}:
-                                nom_final_bz = f"BUZ_{ts_bz}_{idx_bz}.{ext_bz}"
-                            else:
-                                nom_final_bz = f"BUZ_{ts_bz}_{idx_bz}_{base_limpia[:35]}.{ext_bz}"
-                            try:
-                                res_bz = subir_soporte_drive(
-                                    raw_bz, nom_final_bz, tipo="buzon", mime_type=mime_bz, retornar_respuesta=True
-                                )
-                                carp_dest = str(res_bz.get("carpeta", "")).strip()
-                                if "BUZON" not in normalizar_texto(carp_dest):
-                                    alerta_carpeta = (
-                                        f" (⚠️ El archivo se guardó en **{carp_dest or 'otra carpeta'}** en lugar de `Buzon_Transferencias`. "
-                                        "Publica una **Nueva versión** de `Código.gs` en Apps Script para activar `tipo: 'buzon'`.)"
-                                    )
-                                subidos_ok.append(res_bz.get("nombre", nom_final_bz))
-                            except Exception as e_bz:
-                                errores_bz.append(f"{nom_ori_bz}: {e_bz}")
-                    consultar_buzon_drive.clear()
-                    obtener_archivo_privado.clear()
-                    st.session_state.buzon_upload_key += 1
-                    if subidos_ok and not errores_bz and not alerta_carpeta:
-                        st.session_state.msg_buzon_subida = (
-                            "success",
-                            f"✅ {len(subidos_ok)} comprobante(s) guardado(s) en `Buzon_Transferencias`: " + ", ".join(subidos_ok)
-                        )
-                    elif subidos_ok:
-                        extra_e = (" | Errores: " + "; ".join(errores_bz)) if errores_bz else ""
-                        st.session_state.msg_buzon_subida = (
-                            "warning",
-                            f"Subido(s): {', '.join(subidos_ok)}.{alerta_carpeta}{extra_e}"
-                        )
-                    else:
-                        st.session_state.msg_buzon_subida = (
-                            "error",
-                            "No se pudo subir al buzón: " + "; ".join(errores_bz)
-                        )
-                    st.rerun()
 
         idx_origen_def = 0 if archivos_buzon else 1
         origen = st.radio(
@@ -2978,7 +2896,7 @@ def vista_admin(user):
 
         if origen == "📥 Desde Buzón de Drive":
             if not archivos_buzon:
-                st.info("No hay comprobantes pendientes en **Buzon_Transferencias**. Usa **📤 Subir comprobante manualmente** o el bloque de arriba para enviarlo directo al buzón.")
+                st.info("No hay comprobantes pendientes en **Buzon_Transferencias**. Comparte uno desde tu banco a Drive o usa **📤 Subir comprobante manualmente**.")
             else:
                 opciones_buzon = [f"{a['nombre']} ({a['fecha']})" for a in archivos_buzon]
                 idx_sel = st.selectbox("Selecciona el comprobante para previsualizar y cruzar:", range(len(archivos_buzon)), format_func=lambda i: opciones_buzon[i])
