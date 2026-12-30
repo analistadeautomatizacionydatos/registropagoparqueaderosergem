@@ -6,6 +6,7 @@ import math
 import struct
 import wave
 import base64
+import hashlib
 import threading
 import unicodedata
 from urllib.parse import quote
@@ -1167,6 +1168,120 @@ MESES_ES = {
     "SEP": "09", "OCT": "10", "NOV": "11", "DIC": "12"
 }
 
+def rango_fechas_permitidas():
+    """Rango válido para st.date_input (evita que un año OCR erróneo como 2626 bloquee el calendario)."""
+    hoy = hoy_colombia()
+    return date(2024, 1, 1), date(max(hoy.year, 2026) + 1, 12, 31)
+
+def sanear_fecha_ocr(fecha_raw, fallback_date=None):
+    """Valida una fecha extraída por OCR/QR.
+
+    Devuelve (fecha_date, es_dudosa, fecha_cruda):
+    - Si es una fecha real dentro de [2024-01-01, hoy + 1 día], la conserva.
+    - Si está fuera de rango (ej. 2626-12-19 por un cero tachado o 2027-09-01 de resolución DIAN)
+      o es inválida, devuelve hoy (o fallback) y marca es_dudosa=True para alertar al usuario.
+    """
+    hoy = hoy_colombia()
+    min_f, max_f = rango_fechas_permitidas()
+    max_ocr = hoy + timedelta(days=1)
+
+    fb = fallback_date if isinstance(fallback_date, date) else hoy
+    if fb < min_f:
+        fb = min_f
+    elif fb > max_f:
+        fb = max_f
+
+    if fecha_raw is None or str(fecha_raw).strip() == "":
+        return fb, False, ""
+
+    if isinstance(fecha_raw, datetime):
+        d_cand = fecha_raw.date()
+        cruda = d_cand.strftime("%Y-%m-%d")
+    elif isinstance(fecha_raw, date):
+        d_cand = fecha_raw
+        cruda = d_cand.strftime("%Y-%m-%d")
+    else:
+        cruda = str(fecha_raw).strip()
+        try:
+            d_cand = datetime.strptime(cruda[:10], "%Y-%m-%d").date()
+        except Exception:
+            return fb, True, cruda
+
+    if min_f <= d_cand <= max_ocr:
+        return d_cand, False, ""
+    return fb, True, cruda
+
+def extraer_fecha_recibo_texto(texto, fallback_date=None):
+    """Escanea TODAS las fechas del texto OCR, omite rangos DESDE/HASTA y descarta años erróneos (ej. 2626)."""
+    hoy = hoy_colombia()
+    min_f, _ = rango_fechas_permitidas()
+    max_ocr = hoy + timedelta(days=1)
+    fb = fallback_date if isinstance(fallback_date, date) else hoy
+
+    if not texto or not texto.strip():
+        return fb.strftime("%Y-%m-%d"), False, ""
+
+    t_up = texto.upper()
+    meses_pat = "|".join(sorted(MESES_ES.keys(), key=len, reverse=True))
+    etiquetas_prio = ("GENERACI", "EXPEDICI", "EMISI", "IMPRESI", "VENTA", "PAGO", "FECHA", "FECFAC")
+
+    patrones = [
+        (re.compile(rf"(?<!\d)(\d{{4}})[\-\/\s]+({meses_pat})\.?[\-\/\s]+(\d{{1,2}})(?!\d)"), "ymd_m"),
+        (re.compile(rf"(?<!\d)(\d{{1,2}})[\-\/\s]+({meses_pat})\.?[\-\/\s]+(\d{{4}})(?!\d)"), "dmy_m"),
+        (re.compile(r"(?<!\d)(\d{4})[\-\/](\d{2})[\-\/](\d{2})(?!\d)"), "ymd_n"),
+        (re.compile(r"(?<!\d)(\d{2})[\-\/](\d{2})[\-\/](\d{4})(?!\d)"), "dmy_n"),
+    ]
+
+    validos = []     # lista de (fecha_str, es_etiquetada)
+    invalidos = []   # fechas fuera de rango (ej. 2626-12-19) para informar al usuario
+
+    for pat, tipo in patrones:
+        for m in pat.finditer(t_up):
+            ctx_prev = t_up[max(0, m.start() - 18):m.start()]
+            # Omitir vigencia de resolución DIAN (ej. 'DESDE 2025-SEP-01 HASTA 2027-SEP-01')
+            if any(k in ctx_prev for k in ("DESDE", "HASTA", "VENCE")):
+                continue
+
+            try:
+                if tipo == "ymd_m":
+                    y, mo, d = int(m.group(1)), int(MESES_ES[m.group(2)]), int(m.group(3))
+                elif tipo == "dmy_m":
+                    d, mo, y = int(m.group(1)), int(MESES_ES[m.group(2)]), int(m.group(3))
+                elif tipo == "ymd_n":
+                    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                else:
+                    d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                cand_d = date(y, mo, d)
+            except Exception:
+                continue
+
+            cand_str = cand_d.strftime("%Y-%m-%d")
+            # Revisar el inicio de la línea para priorizar fechas de emisión/generación/impresión/pago
+            ini_linea = t_up.rfind("\n", 0, m.start()) + 1
+            linea_prev = t_up[ini_linea:m.start()]
+            es_etq = any(ep in linea_prev for ep in etiquetas_prio)
+
+            if min_f <= cand_d <= max_ocr:
+                validos.append((cand_str, es_etq))
+            else:
+                invalidos.append(cand_str)
+
+    if validos:
+        conteos = {}
+        prio_map = {}
+        orden = []
+        for fs, es_etq in validos:
+            if fs not in conteos:
+                orden.append(fs)
+            conteos[fs] = conteos.get(fs, 0) + 1
+            prio_map[fs] = prio_map.get(fs, False) or es_etq
+        mejor = max(orden, key=lambda fs: (1 if prio_map[fs] else 0, conteos[fs]))
+        return mejor, False, ""
+
+    if invalidos:
+        return fb.strftime("%Y-%m-%d"), True, invalidos[0]
+    return fb.strftime("%Y-%m-%d"), False, ""
+
 def limpiar_valor_cop(texto_num):
     sin_dec = re.sub(r"[\.,]\d{2}$", "", str(texto_num).strip())
     solo_digitos = re.sub(r"\D", "", sin_dec)
@@ -1289,7 +1404,10 @@ def _parsear_texto_factura_pdf(texto, resultado):
                 break
 
     if fecha_encontrada:
-        resultado["fecha_recibo"] = fecha_encontrada
+        fec_ok, fec_dud, fec_raw = sanear_fecha_ocr(fecha_encontrada)
+        resultado["fecha_recibo"] = fec_ok.strftime("%Y-%m-%d")
+        resultado["fecha_dudosa"] = fec_dud
+        resultado["fecha_ocr_cruda"] = fec_raw
 
     # 5. Valor total a pagar
     if resultado["valor"] == 0:
@@ -1339,6 +1457,8 @@ def analizar_recibo_pdf(pdf_bytes):
         "cufe": "",
         "placa_recibo": "",
         "qr_detectado": False,
+        "fecha_dudosa": False,
+        "fecha_ocr_cruda": "",
         "calidad_ok": False,
         "es_pdf": True,
         "fuente_lectura": "PDF",
@@ -1406,6 +1526,8 @@ def analizar_recibo_pdf(pdf_bytes):
                 resultado["placa_recibo"] = datos_img["placa_recibo"]
             if datos_img.get("fecha_recibo") and not textos_extraidos:
                 resultado["fecha_recibo"] = datos_img["fecha_recibo"]
+                resultado["fecha_dudosa"] = bool(datos_img.get("fecha_dudosa", False))
+                resultado["fecha_ocr_cruda"] = str(datos_img.get("fecha_ocr_cruda", ""))
 
     resultado["dependencia_faltante"] = (not algun_lector_ok)
 
@@ -1435,6 +1557,8 @@ def analizar_recibo(image_bytes):
         "placa_recibo": "",
         "qr_detectado": False,
         "es_transferencia_detectada": False,
+        "fecha_dudosa": False,
+        "fecha_ocr_cruda": "",
         "calidad_ok": False
     }
 
@@ -1471,7 +1595,11 @@ def analizar_recibo(image_bytes):
         m_cufe = re.search(r"(?:CUFE|documentkey)[:=]\s*([a-fA-F0-9]{40,})", qr_texto, re.IGNORECASE)
 
         if m_fac: resultado["n_factura"] = m_fac.group(1).strip()
-        if m_fec: resultado["fecha_recibo"] = m_fec.group(1).strip()
+        if m_fec:
+            fec_qr, dud_qr, raw_qr = sanear_fecha_ocr(m_fec.group(1).strip())
+            resultado["fecha_recibo"] = fec_qr.strftime("%Y-%m-%d")
+            resultado["fecha_dudosa"] = dud_qr
+            resultado["fecha_ocr_cruda"] = raw_qr
         if m_val: resultado["valor"] = int(float(m_val.group(1)))
         if m_cufe: resultado["cufe"] = m_cufe.group(1).strip()
     resultado["placa_recibo"] = extraer_placa_de_texto(texto)
@@ -1490,12 +1618,10 @@ def analizar_recibo(image_bytes):
             resultado["n_factura"] = m_vid.group(1).upper().replace(" ", "-")
 
     if not resultado["qr_detectado"]:
-        m_f1 = re.search(r"(\d{4})[\-\/]([A-Z]{3})[\-\/](\d{2})", texto.upper())
-        m_f2 = re.search(r"(\d{2})[\-\/]([A-Z]{3})[\-\/](\d{4})", texto.upper())
-        if m_f1 and m_f1.group(2) in MESES_ES:
-            resultado["fecha_recibo"] = f"{m_f1.group(1)}-{MESES_ES[m_f1.group(2)]}-{m_f1.group(3)}"
-        elif m_f2 and m_f2.group(2) in MESES_ES:
-            resultado["fecha_recibo"] = f"{m_f2.group(3)}-{MESES_ES[m_f2.group(2)]}-{m_f2.group(1)}"
+        fec_ocr_s, dud_ocr, raw_ocr = extraer_fecha_recibo_texto(texto)
+        resultado["fecha_recibo"] = fec_ocr_s
+        resultado["fecha_dudosa"] = dud_ocr
+        resultado["fecha_ocr_cruda"] = raw_ocr
 
     if resultado["valor"] == 0:
         m_tot = re.search(r"TOTAL\s*[:\.\s]*\$?\s*([\d\.,]+)", texto, re.IGNORECASE)
@@ -1523,6 +1649,8 @@ def _parsear_texto_transferencia(texto):
         "destinatario_texto": "",
         "cuentas_prioritarias": [],
         "cuentas_todas": [],
+        "fecha_dudosa": False,
+        "fecha_ocr_cruda": "",
     }
     if not texto or not texto.strip():
         return res
@@ -1564,14 +1692,20 @@ def _parsear_texto_transferencia(texto):
     m_f_corta = re.search(r"(\d{1,2})\s+([a-zA-Z]{3})\s+(\d{4})", texto, re.IGNORECASE)
     m_f_iso = re.search(r"(\d{4})[/\-](\d{2})[/\-](\d{2})", texto)
     m_f_dmy = re.search(r"\b(\d{2})/(\d{2})/(\d{4})\b", texto)
+    fecha_tr_cand = ""
     if m_f_larga and m_f_larga.group(2).upper() in MESES_ES:
-        res["fecha"] = f"{m_f_larga.group(3)}-{MESES_ES[m_f_larga.group(2).upper()]}-{int(m_f_larga.group(1)):02d}"
+        fecha_tr_cand = f"{m_f_larga.group(3)}-{MESES_ES[m_f_larga.group(2).upper()]}-{int(m_f_larga.group(1)):02d}"
     elif m_f_corta and m_f_corta.group(2).upper() in MESES_ES:
-        res["fecha"] = f"{m_f_corta.group(3)}-{MESES_ES[m_f_corta.group(2).upper()]}-{int(m_f_corta.group(1)):02d}"
+        fecha_tr_cand = f"{m_f_corta.group(3)}-{MESES_ES[m_f_corta.group(2).upper()]}-{int(m_f_corta.group(1)):02d}"
     elif m_f_iso:
-        res["fecha"] = f"{m_f_iso.group(1)}-{m_f_iso.group(2)}-{m_f_iso.group(3)}"
+        fecha_tr_cand = f"{m_f_iso.group(1)}-{m_f_iso.group(2)}-{m_f_iso.group(3)}"
     elif m_f_dmy:
-        res["fecha"] = f"{m_f_dmy.group(3)}-{m_f_dmy.group(2)}-{m_f_dmy.group(1)}"
+        fecha_tr_cand = f"{m_f_dmy.group(3)}-{m_f_dmy.group(2)}-{m_f_dmy.group(1)}"
+    if fecha_tr_cand:
+        fec_tr_ok, dud_tr, raw_tr = sanear_fecha_ocr(fecha_tr_cand)
+        res["fecha"] = fec_tr_ok.strftime("%Y-%m-%d")
+        res["fecha_dudosa"] = dud_tr
+        res["fecha_ocr_cruda"] = raw_tr
 
     m_dest = re.search(r"(?:^|\n)\s*(?:Para|Destinatario)\s*[:\n\r\s]+([^\n\r]{2,55})", texto, re.IGNORECASE)
     if m_dest:
@@ -2377,7 +2511,8 @@ def render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log, df_c
             with st.expander("➕ Registrar ingreso / movimiento en Caja", expanded=(not res_caja["tiene_caja_global"])):
                 with st.form(f"form_caja_{st.session_state.caja_form_key}"):
                     f_c1, f_c2 = st.columns(2)
-                    fec_cj = f_c1.date_input("Fecha del ingreso / movimiento", value=hoy_colombia())
+                    min_f_cj, max_f_cj = rango_fechas_permitidas()
+                    fec_cj = f_c1.date_input("Fecha del ingreso / movimiento", value=hoy_colombia(), min_value=min_f_cj, max_value=max_f_cj)
                     tipo_cj_sel = f_c2.selectbox(
                         "Tipo de movimiento",
                         ["Ingreso / Reposición (+)", "Ajuste / Salida de Caja (-)"]
@@ -2801,13 +2936,24 @@ def vista_mensajero(user):
                             "El registro quedará marcado para revisión."
                         )
 
-                    try:
-                        fecha_def_m = datetime.strptime(datos["fecha_recibo"], "%Y-%m-%d").date()
-                    except Exception:
-                        fecha_def_m = hoy_colombia()
+                    min_f_m, max_f_m = rango_fechas_permitidas()
+                    fecha_def_m, dud_m_ui, raw_m_ui = sanear_fecha_ocr(datos.get("fecha_recibo", ""))
+                    if datos.get("fecha_dudosa") or dud_m_ui:
+                        cruda_m_txt = datos.get("fecha_ocr_cruda") or raw_m_ui
+                        st.warning(
+                            f"⚠️ La fecha detectada por OCR (`{cruda_m_txt}`) no es válida. "
+                            f"Se dejó `{fecha_def_m.strftime('%Y-%m-%d')}` como referencia; selecciona la fecha real del recibo."
+                        )
 
-                    with st.form(f"confirmar_recibo_{st.session_state.upload_key}"):
-                        f_recibo = st.date_input("Fecha del recibo", value=fecha_def_m)
+                    hash_img_m = hashlib.md5(img_bytes).hexdigest()[:8]
+                    with st.form(f"confirmar_recibo_{st.session_state.upload_key}_{hash_img_m}"):
+                        f_recibo = st.date_input(
+                            "Fecha del recibo",
+                            value=fecha_def_m,
+                            min_value=min_f_m,
+                            max_value=max_f_m,
+                            key=f"m_fec_{st.session_state.upload_key}_{hash_img_m}"
+                        )
                         n_fac = st.text_input("Número de Factura / Recibo", value=datos["n_factura"])
                         placa_leida = re.sub(r"\s+", "", st.text_input("Placa detectada en el recibo", value=datos["placa_recibo"])).upper()
                         valor = st.number_input("Valor Total ($ COP)", min_value=0, step=500, value=int(datos["valor"]))
@@ -3476,11 +3622,21 @@ def vista_admin(user):
                         lbl_val = "Valor Reintegrado ($ COP)" if es_reintegro else "Valor Transferido ($ COP)"
                         lbl_fec = "Fecha Reintegro" if es_reintegro else "Fecha Transferencia"
                         val_tr = c1.number_input(lbl_val, min_value=0, step=500, value=int(datos_tr["valor"]), key=f"pago_val_{k_suf}")
-                        try:
-                            fec_def_tr = datetime.strptime(datos_tr["fecha"], "%Y-%m-%d").date()
-                        except Exception:
-                            fec_def_tr = hoy_colombia()
-                        f_tr = c2.date_input(lbl_fec, value=fec_def_tr, key=f"pago_fec_{k_suf}")
+                        min_f_tr, max_f_tr = rango_fechas_permitidas()
+                        fec_def_tr, dud_tr_ui, raw_tr_ui = sanear_fecha_ocr(datos_tr.get("fecha", ""))
+                        if datos_tr.get("fecha_dudosa") or dud_tr_ui:
+                            cruda_tr_txt = datos_tr.get("fecha_ocr_cruda") or raw_tr_ui
+                            st.warning(
+                                f"⚠️ La fecha leída en el comprobante (`{cruda_tr_txt}`) no es válida. "
+                                f"Se dejó `{fec_def_tr.strftime('%Y-%m-%d')}` como referencia; verifícala antes de confirmar."
+                            )
+                        f_tr = c2.date_input(
+                            lbl_fec,
+                            value=fec_def_tr,
+                            min_value=min_f_tr,
+                            max_value=max_f_tr,
+                            key=f"pago_fec_{k_suf}"
+                        )
                         ref_tr = st.text_input("N° Comprobante / Referencia" + (" (opcional si fue efectivo)" if es_modo_efectivo else ""), value=datos_tr["referencia"], key=f"pago_ref_{k_suf}").strip()
                         obs_default = (
                             f"[REINTEGRO] {datos_tr['canal']}" + (f" Ref: {datos_tr['referencia']}" if datos_tr["referencia"] else "")
@@ -3664,10 +3820,14 @@ def vista_admin(user):
                             f"de {sel_mens_rec} ({placa_asig_rec})."
                         )
 
-                    try:
-                        fecha_def_adm = datetime.strptime(datos_adm["fecha_recibo"], "%Y-%m-%d").date()
-                    except Exception:
-                        fecha_def_adm = hoy_colombia()
+                    min_f_adm, max_f_adm = rango_fechas_permitidas()
+                    fecha_def_adm, dud_adm_ui, raw_adm_ui = sanear_fecha_ocr(datos_adm.get("fecha_recibo", ""))
+                    if datos_adm.get("fecha_dudosa") or dud_adm_ui:
+                        cruda_adm_txt = datos_adm.get("fecha_ocr_cruda") or raw_adm_ui
+                        st.warning(
+                            f"⚠️ La fecha detectada por OCR (`{cruda_adm_txt}`) no es válida. "
+                            f"Se dejó `{fecha_def_adm.strftime('%Y-%m-%d')}` como referencia; selecciona la fecha real del recibo."
+                        )
 
                     motivos_base = []
                     if es_pdf_adm:
@@ -3679,9 +3839,16 @@ def vista_admin(user):
                     placa_difiere_ocr = bool(datos_adm["placa_recibo"] and datos_adm["placa_recibo"] != placa_asig_rec)
                     idx_est_def = 1 if (motivos_base or placa_difiere_ocr) else 0
 
-                    with st.form(f"form_recibo_admin_{st.session_state.recibo_admin_key}_{usr_asig_rec}"):
+                    hash_img_adm = hashlib.md5(img_bytes_adm).hexdigest()[:8]
+                    with st.form(f"form_recibo_admin_{st.session_state.recibo_admin_key}_{usr_asig_rec}_{hash_img_adm}"):
                         c_r1, c_r2 = st.columns(2)
-                        f_rec_adm = c_r1.date_input("Fecha del recibo", value=fecha_def_adm)
+                        f_rec_adm = c_r1.date_input(
+                            "Fecha del recibo",
+                            value=fecha_def_adm,
+                            min_value=min_f_adm,
+                            max_value=max_f_adm,
+                            key=f"adm_fec_{st.session_state.recibo_admin_key}_{usr_asig_rec}_{hash_img_adm}"
+                        )
                         val_adm = c_r2.number_input("Valor Total ($ COP)", min_value=0, step=500, value=int(datos_adm["valor"]))
 
                         c_r3, c_r4 = st.columns(2)
