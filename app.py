@@ -264,6 +264,7 @@ def cargar_todo():
         "CONSIGNACIONES": _lista_a_df(paquete.get("CONSIGNACIONES", [])),
         "SALDOS_ANTERIORES": _lista_a_df(paquete.get("SALDOS_ANTERIORES", [])),
         "TRAZABILIDAD": _lista_a_df(paquete.get("TRAZABILIDAD", [])),
+        "CAJA_MOVIMIENTOS": _lista_a_df(paquete.get("CAJA_MOVIMIENTOS", [])),
     }
 
 @st.cache_data(ttl=90, show_spinner=False)
@@ -382,6 +383,14 @@ def registrar_reintegro_backend(payload_reintegro):
     """Registra un REINTEGRO en negativo en CONSIGNACIONES y descuenta anticipos abiertos."""
     payload = {"accion": "registrar_reintegro"}
     payload.update(payload_reintegro)
+    resp = HTTP.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    resp.raise_for_status()
+    return resp.json()
+
+def registrar_movimiento_caja_backend(payload_caja):
+    """Registra un ingreso o ajuste en la hoja CAJA_MOVIMIENTOS."""
+    payload = {"accion": "registrar_movimiento_caja"}
+    payload.update(payload_caja)
     resp = HTTP.post(APPS_SCRIPT_URL, json=payload, timeout=30)
     resp.raise_for_status()
     return resp.json()
@@ -912,7 +921,7 @@ def estilo_semaforo(val):
 # ==============================================================================
 # GENERADOR DE INFORME GERENCIAL EN EXCEL (.XLSX) CON FORMATO CORPORATIVO
 # ==============================================================================
-def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
+def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log, resumen_caja=None, df_caja=None):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         total_consig = int(df_liq["CONSIGNADO"].sum()) if not df_liq.empty else 0
@@ -1005,6 +1014,28 @@ def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
         else:
             pd.DataFrame({"Info": ["Sin recibos registrados en esta quincena"]}).to_excel(writer, sheet_name="Detalle_Recibos", index=False)
 
+        if resumen_caja is not None:
+            caja_rows = [
+                ["RESUMEN DE CAJA / FONDO DE PARQUEADEROS (GLOBAL)", ""],
+                ["Quincena Analizada", quincena_sel],
+                ["Inicio de Control de Caja", resumen_caja.get("q_inicio") or "Sin registros"],
+                ["", ""],
+                ["CONCEPTO", "VALOR ($ COP)"],
+                ["Arrastre Saldo Caja Anterior", int(resumen_caja.get("arrastre_ant", 0))],
+                ["Ingresos a Caja en Quincena", int(resumen_caja.get("ingresos_q", 0))],
+                ["Total Disponible en Caja", int(resumen_caja.get("disponible_total", 0))],
+                ["Consignado a Mensajeros (Bruto)", int(resumen_caja.get("consignado_q", 0))],
+                ["Reintegros Devueltos a Caja (+)", int(resumen_caja.get("reintegros_q", 0))],
+                ["Salidas Netas de Caja", int(resumen_caja.get("salidas_netas_q", 0))],
+                ["Saldo Restante en Caja (Acumulado)", int(resumen_caja.get("saldo_actual", 0))],
+            ]
+            pd.DataFrame(caja_rows).to_excel(writer, sheet_name="Control_Caja", index=False, header=False)
+            if df_caja is not None and not df_caja.empty:
+                df_c_exp = df_caja.copy()
+                if "MONTO" in df_c_exp.columns:
+                    df_c_exp["MONTO"] = df_c_exp["MONTO"].apply(a_numero)
+                df_c_exp.to_excel(writer, sheet_name="Control_Caja", startrow=14, index=False)
+
         from openpyxl.styles import Font, PatternFill, Alignment
         wb = writer.book
         fill_azul = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
@@ -1064,6 +1095,34 @@ def generar_informe_gerencial_excel(quincena_sel, df_liq, df_rec_q, df_log):
                 col_val = cols_det.index("VALOR") + 1
                 for r in range(2, ws.max_row + 1):
                     ws.cell(row=r, column=col_val).number_format = "$#,##0"
+
+        if "Control_Caja" in wb.sheetnames:
+            ws_cj = wb["Control_Caja"]
+            ws_cj.column_dimensions["A"].width = 40
+            ws_cj.column_dimensions["B"].width = 20
+            ws_cj.column_dimensions["C"].width = 16
+            ws_cj.column_dimensions["D"].width = 18
+            ws_cj.column_dimensions["E"].width = 34
+            ws_cj.column_dimensions["F"].width = 24
+            ws_cj.column_dimensions["G"].width = 20
+            ws_cj.column_dimensions["H"].width = 36
+            for r in [1, 5]:
+                for c in [1, 2]:
+                    cell = ws_cj.cell(row=r, column=c)
+                    cell.fill = fill_azul
+                    cell.font = font_blanco
+            for r in range(6, 13):
+                ws_cj.cell(row=r, column=2).number_format = "$#,##0"
+            if ws_cj.max_row >= 15:
+                headers_cj = [str(ws_cj.cell(row=15, column=c).value or "").strip() for c in range(1, ws_cj.max_column + 1)]
+                for c in range(1, ws_cj.max_column + 1):
+                    cell = ws_cj.cell(row=15, column=c)
+                    cell.fill = fill_azul
+                    cell.font = font_blanco
+                if "MONTO" in headers_cj:
+                    col_m = headers_cj.index("MONTO") + 1
+                    for r in range(16, ws_cj.max_row + 1):
+                        ws_cj.cell(row=r, column=col_m).number_format = "$#,##0"
 
     return output.getvalue()
 
@@ -1638,12 +1697,90 @@ def analizar_comprobante_transferencia_pdf(pdf_bytes):
 # ==============================================================================
 # CÁLCULO DINÁMICO DE LIQUIDACIÓN QUINCENAL Y KPIs
 # ==============================================================================
-def obtener_quincenas_disponibles(df_rec, df_con, df_saldos):
+def obtener_quincenas_disponibles(df_rec, df_con, df_saldos, df_caja=None):
     qs = {obtener_quincena(hoy_colombia())}
-    for df, col in [(df_rec, "QUINCENA"), (df_con, "QUINCENA"), (df_saldos, "QUINCENA_ACTUAL")]:
-        if not df.empty and col in df.columns:
+    fuentes = [(df_rec, "QUINCENA"), (df_con, "QUINCENA"), (df_saldos, "QUINCENA_ACTUAL")]
+    if df_caja is not None:
+        fuentes.append((df_caja, "QUINCENA"))
+    for df, col in fuentes:
+        if df is not None and not df.empty and col in df.columns:
             qs.update(x.strip() for x in df[col].astype(str) if x.strip())
     return sorted(list(qs), reverse=True)
+
+def calcular_resumen_caja(quincena_sel, df_caja, df_con):
+    """Calcula el saldo GLOBAL de la Caja / Fondo de Parqueaderos (todas las flotas).
+
+    El arrastre entre quincenas inicia únicamente desde la primera quincena que tenga
+    movimientos registrados en CAJA_MOVIMIENTOS para no distorsionar con históricos previos.
+    """
+    ing_q = 0
+    arrastre_caja_ant = 0
+    consig_q = 0
+    reint_q = 0
+    arrastre_consig_ant = 0
+    arrastre_reint_ant = 0
+    q_inicio = ""
+    tiene_caja_global = False
+    df_caja_q = pd.DataFrame()
+
+    if df_caja is not None and not df_caja.empty and "QUINCENA" in df_caja.columns and "MONTO" in df_caja.columns:
+        qs_validas = sorted({str(x).strip() for x in df_caja["QUINCENA"].tolist() if str(x).strip()})
+        if qs_validas:
+            tiene_caja_global = True
+            q_inicio = qs_validas[0]
+            df_caja_q = df_caja[df_caja["QUINCENA"].astype(str).str.strip() == quincena_sel].copy()
+            for _, rc in df_caja.iterrows():
+                qc = str(rc.get("QUINCENA", "")).strip()
+                mc = a_numero(rc.get("MONTO", 0))
+                if not qc:
+                    continue
+                if qc == quincena_sel:
+                    ing_q += mc
+                elif qc >= q_inicio and qc < quincena_sel:
+                    arrastre_caja_ant += mc
+
+    if df_con is not None and not df_con.empty and "QUINCENA" in df_con.columns:
+        for _, r in df_con.iterrows():
+            qc = str(r.get("QUINCENA", "")).strip()
+            if not qc:
+                continue
+            vc = a_numero(r.get("VALOR_CONSIGNADO", 0))
+            es_r = es_movimiento_reintegro(r)
+            if qc == quincena_sel:
+                if es_r:
+                    reint_q += abs(vc)
+                else:
+                    consig_q += vc
+            elif tiene_caja_global and q_inicio and qc >= q_inicio and qc < quincena_sel:
+                if es_r:
+                    arrastre_reint_ant += abs(vc)
+                else:
+                    arrastre_consig_ant += vc
+
+    arrastre_neto_ant = (arrastre_caja_ant - arrastre_consig_ant + arrastre_reint_ant) if (tiene_caja_global and quincena_sel > q_inicio) else 0
+    disponible_total = arrastre_neto_ant + ing_q
+    salidas_netas_q = consig_q - reint_q
+    saldo_quincena = ing_q - salidas_netas_q
+    saldo_actual = disponible_total - salidas_netas_q
+    pct_usado = (salidas_netas_q / disponible_total * 100.0) if disponible_total > 0 else 0.0
+
+    return {
+        "quincena": quincena_sel,
+        "q_inicio": q_inicio,
+        "tiene_caja_global": tiene_caja_global,
+        "tiene_mov_en_q": not df_caja_q.empty,
+        "antes_de_inicio": bool(tiene_caja_global and quincena_sel < q_inicio),
+        "arrastre_ant": arrastre_neto_ant,
+        "ingresos_q": ing_q,
+        "disponible_total": disponible_total,
+        "consignado_q": consig_q,
+        "reintegros_q": reint_q,
+        "salidas_netas_q": salidas_netas_q,
+        "saldo_quincena": saldo_quincena,
+        "saldo_actual": saldo_actual,
+        "pct_usado": pct_usado,
+        "df_caja_q": df_caja_q,
+    }
 
 def calcular_liquidacion_dinamica(quincena_sel, df_users, df_rec, df_con, df_saldos):
     """Liquida estrictamente por USUARIO único (sin duplicar cuando dos personas comparten placa)."""
@@ -2072,6 +2209,9 @@ for key_def, val_def in [
     ("msg_exito_recibo_admin", None),
     ("msg_auditoria", None),
     ("msg_cruce_pagos", None),
+    ("msg_caja", None),
+    ("caja_form_key", 0),
+    ("procesando_caja", False),
     ("ultimo_id_tabla_rec", None),
     ("ultimo_mensajero_recibo_admin", None),
     ("ultimo_whatsapp", None),
@@ -2132,11 +2272,15 @@ def mostrar_login():
 # ==============================================================================
 # COMPONENTE REUTILIZABLE: DASHBOARD EJECUTIVO (ADMIN Y GERENCIA)
 # ==============================================================================
-def render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log):
-    quincenas = obtener_quincenas_disponibles(df_rec, df_con, df_saldos)
+def render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log, df_caja=None, user=None, permitir_editar_caja=False):
+    if df_caja is None:
+        df_caja = pd.DataFrame()
+    quincenas = obtener_quincenas_disponibles(df_rec, df_con, df_saldos, df_caja)
     c_q, c_flota, c_exp = st.columns([1.2, 1.2, 1.2])
     q_sel = c_q.selectbox("📅 Quincena a analizar:", quincenas, key="dash_q")
     f_sel = c_flota.selectbox("🚐 Filtrar por flota:", ["TODAS", "CARRY VAN", "MOTO"], key="dash_f")
+
+    res_caja = calcular_resumen_caja(q_sel, df_caja, df_con)
 
     idx_u = construir_indice_usuarios(df_users)
     df_liq = calcular_liquidacion_dinamica(q_sel, df_users, df_rec, df_con, df_saldos)
@@ -2154,7 +2298,7 @@ def render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log):
 
     with c_exp:
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-        excel_bytes = generar_informe_gerencial_excel(q_sel, df_liq, rec_q, df_log)
+        excel_bytes = generar_informe_gerencial_excel(q_sel, df_liq, rec_q, df_log, resumen_caja=res_caja, df_caja=df_caja)
         st.download_button(
             "📊 Descargar Informe Gerencial (Excel)",
             data=excel_bytes,
@@ -2164,6 +2308,170 @@ def render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log):
             use_container_width=True,
             key="btn_excel_dash"
         )
+
+    if st.session_state.msg_caja:
+        tipo_cj, txt_cj = st.session_state.msg_caja
+        if tipo_cj == "success":
+            st.success(txt_cj)
+        elif tipo_cj == "warning":
+            st.warning(txt_cj)
+        else:
+            st.error(txt_cj)
+        st.session_state.msg_caja = None
+
+    # ------------------------------------------------------------------
+    # 0. CONTROL DE CAJA / FONDO DE PARQUEADEROS (GLOBAL)
+    # ------------------------------------------------------------------
+    st.markdown("**💼 Control de Caja / Fondo de Parqueaderos (Global)**")
+    if f_sel != "TODAS":
+        st.caption("ℹ️ La Caja es un fondo único para todas las flotas (Carry Van + Motos); el filtro de flota no aplica a este saldo.")
+
+    cj1, cj2, cj3, cj4 = st.columns(4)
+    delta_ing = f"Arrastre ant.: ${res_caja['arrastre_ant']:,.0f}" if res_caja["arrastre_ant"] != 0 else None
+    cj1.metric(
+        f"💼 Ingreso Caja ({q_sel})",
+        f"${res_caja['ingresos_q']:,.0f}",
+        delta=delta_ing
+    )
+    cj2.metric(
+        "📤 Consignado Neto",
+        f"${res_caja['salidas_netas_q']:,.0f}",
+        help=f"Consignado bruto: ${res_caja['consignado_q']:,.0f} − Reintegros devueltos a caja: ${res_caja['reintegros_q']:,.0f}"
+    )
+    cj3.metric(
+        "💵 Saldo Restante en Caja",
+        f"${res_caja['saldo_actual']:,.0f}",
+        help="Disponible total (arrastre desde el inicio del control de caja + ingresos de la quincena) menos lo consignado neto."
+    )
+    cj4.metric(
+        "📊 % Caja Utilizada",
+        f"{res_caja['pct_usado']:.1f}%" if res_caja["disponible_total"] > 0 else "—"
+    )
+
+    if res_caja["antes_de_inicio"]:
+        st.caption(f"ℹ️ El control de caja inicia en `{res_caja['q_inicio']}`; no hay ingresos de caja registrados para `{q_sel}`.")
+    elif not res_caja["tiene_caja_global"]:
+        if permitir_editar_caja:
+            st.info("ℹ️ Aún no hay dinero ingresado en Caja. Abre **➕ Registrar ingreso / movimiento en Caja** abajo para cargar tu base (ej. **$2,000,000** para `2026-12-2Q`).")
+        else:
+            st.caption("ℹ️ Aún no se han registrado ingresos en Caja.")
+    else:
+        if res_caja["disponible_total"] > 0:
+            st.progress(min(1.0, max(0.0, res_caja["pct_usado"] / 100.0)))
+        if res_caja["saldo_actual"] < 0:
+            st.warning(
+                f"⚠️ La caja presenta un sobregiro de **${abs(res_caja['saldo_actual']):,.0f}**: "
+                "se ha consignado más dinero del registrado en `CAJA_MOVIMIENTOS`."
+            )
+        st.caption(
+            f"Detalle `{q_sel}` — Disponible: **${res_caja['disponible_total']:,.0f}** "
+            f"(Arrastre: **${res_caja['arrastre_ant']:,.0f}** + Ingreso Q: **${res_caja['ingresos_q']:,.0f}**)  ·  "
+            f"Consignado bruto: **${res_caja['consignado_q']:,.0f}**  ·  "
+            f"Reintegros devueltos (+): **${res_caja['reintegros_q']:,.0f}**  ·  "
+            f"Control activo desde `{res_caja['q_inicio']}`."
+        )
+
+    if permitir_editar_caja:
+        c_exp_cj, c_hist_cj = st.columns([1.2, 1])
+        with c_exp_cj:
+            with st.expander("➕ Registrar ingreso / movimiento en Caja", expanded=(not res_caja["tiene_caja_global"])):
+                with st.form(f"form_caja_{st.session_state.caja_form_key}"):
+                    f_c1, f_c2 = st.columns(2)
+                    fec_cj = f_c1.date_input("Fecha del ingreso / movimiento", value=hoy_colombia())
+                    tipo_cj_sel = f_c2.selectbox(
+                        "Tipo de movimiento",
+                        ["Ingreso / Reposición (+)", "Ajuste / Salida de Caja (-)"]
+                    )
+                    q_dest_cj = obtener_quincena(fec_cj)
+                    st.caption(f"Se registrará en la quincena **`{q_dest_cj}`**.")
+                    monto_cj = st.number_input(
+                        "Valor ($ COP)",
+                        min_value=0,
+                        step=50000,
+                        value=0,
+                        help="Ej: 1000000, 1500000 o 2000000."
+                    )
+                    concepto_cj = st.text_input(
+                        "Concepto",
+                        value="Base / Reposición quincenal",
+                        placeholder="Ej: Base caja 2Q diciembre / Reposición adicional"
+                    ).strip()
+                    obs_cj = st.text_input(
+                        "Observaciones (opcional)",
+                        placeholder="Ej: Entregado por Tesorería / Transferencia a cuenta operativa"
+                    ).strip()
+                    guardar_cj = st.form_submit_button(
+                        "💾 Guardar en Caja",
+                        type="primary",
+                        use_container_width=True,
+                        disabled=st.session_state.procesando_caja
+                    )
+                    if guardar_cj:
+                        if monto_cj <= 0:
+                            st.error("El valor debe ser mayor a $0.")
+                        else:
+                            st.session_state.procesando_caja = True
+                            monto_signed = int(monto_cj) if tipo_cj_sel.startswith("Ingreso") else -int(monto_cj)
+                            try:
+                                with st.spinner("Guardando movimiento en Caja..."):
+                                    res_save_cj = registrar_movimiento_caja_backend({
+                                        "fecha_ingreso": fec_cj.strftime("%Y-%m-%d"),
+                                        "quincena": q_dest_cj,
+                                        "monto": monto_signed,
+                                        "concepto": concepto_cj or tipo_cj_sel,
+                                        "registrado_por": user["NOMBRE_COMPLETO"] if user else "ADMIN",
+                                        "observaciones": obs_cj,
+                                        "usuario": user["USUARIO"] if user else "ADMIN",
+                                        "rol": user["ROL"] if user else "ADMIN",
+                                    })
+                                if not res_save_cj.get("ok"):
+                                    st.error(
+                                        f"No se pudo guardar en Caja: {res_save_cj.get('error', 'Error desconocido')}. "
+                                        "Si dice 'Acción POST no reconocida', publica la nueva versión de `Código.gs` en Apps Script."
+                                    )
+                                else:
+                                    signo_lbl = f"+${int(monto_cj):,.0f}" if monto_signed > 0 else f"-${int(monto_cj):,.0f}"
+                                    st.session_state.msg_caja = (
+                                        "success",
+                                        f"✅ Movimiento registrado en Caja (**{signo_lbl}** en `{q_dest_cj}` · ID `{res_save_cj.get('id_caja', '')}`). El saldo ya quedó actualizado."
+                                    )
+                                    st.session_state.caja_form_key += 1
+                                    st.cache_data.clear()
+                                    st.session_state.procesando_caja = False
+                                    st.rerun()
+                            except Exception as e_cj:
+                                st.error(f"Error guardando en Caja: {e_cj}")
+                            st.session_state.procesando_caja = False
+        with c_hist_cj:
+            with st.expander("📜 Ver historial de movimientos de Caja", expanded=False):
+                if df_caja is not None and not df_caja.empty:
+                    df_cj_show = df_caja.copy()
+                    if "MONTO" in df_cj_show.columns:
+                        df_cj_show["MONTO"] = df_cj_show["MONTO"].apply(a_numero)
+                        st.dataframe(
+                            df_cj_show.iloc[::-1].style.format({"MONTO": "${:,.0f}"}),
+                            use_container_width=True,
+                            hide_index=True
+                        )
+                    else:
+                        st.dataframe(df_cj_show.iloc[::-1], use_container_width=True, hide_index=True)
+                    st.caption("Para corregir un error de digitación, registra un **Ajuste / Salida de Caja (-)** o edita la fila en la pestaña `CAJA_MOVIMIENTOS` de Google Sheets.")
+                else:
+                    st.caption("Todavía no hay movimientos en `CAJA_MOVIMIENTOS`.")
+    elif df_caja is not None and not df_caja.empty:
+        with st.expander("📜 Ver historial de movimientos de Caja", expanded=False):
+            df_cj_show = df_caja.copy()
+            if "MONTO" in df_cj_show.columns:
+                df_cj_show["MONTO"] = df_cj_show["MONTO"].apply(a_numero)
+                st.dataframe(
+                    df_cj_show.iloc[::-1].style.format({"MONTO": "${:,.0f}"}),
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.dataframe(df_cj_show.iloc[::-1], use_container_width=True, hide_index=True)
+
+    st.markdown("---")
 
     total_consig = int(df_liq["CONSIGNADO"].sum()) if not df_liq.empty else 0
     total_reint = int(df_liq["REINTEGROS"].sum()) if (not df_liq.empty and "REINTEGROS" in df_liq.columns) else 0
@@ -2640,7 +2948,7 @@ def vista_mensajero(user):
             sel_p = c1.selectbox("Selecciona ID de consignación", mis_pagos["ID_PAGO"].tolist(), key="m_ver_pago")
             fila_p = mis_pagos[mis_pagos["ID_PAGO"].astype(str) == str(sel_p)].iloc[0]
             if c2.button("👁️ Ver Comprobante", use_container_width=True):
-                mostrar_soporte_privado(fila_p.get("LINK_COMPROBANTE", ""), f"Transferencia {sel_p} por ${fila_p['VALOR_CONSIGNADO']}")
+                mostrar_soporte_privado(fila_p.get("LINK_COMPROBANTE", ""), f"Transferencia {sel_p} por ${a_numero(fila_p['VALOR_CONSIGNADO']):,.0f}")
         else:
             st.info("Aún no tienes consignaciones registradas.")
 
@@ -2674,7 +2982,7 @@ def barra_metricas_en_vivo(es_admin_alerta=False):
                 evs = [
                     {
                         "titulo": "⚠️ Revisión Manual" if str(r.get("ESTADO_AUDITORIA", "")).upper() == "REVISION MANUAL" else "Nuevo Recibo",
-                        "detalle": f"{r.get('MENSAJERO', '')} · {r.get('N_FACTURA', '')} · ${r.get('VALOR', '')}"
+                        "detalle": f"{r.get('MENSAJERO', '')} · {r.get('N_FACTURA', '')} · ${a_numero(r.get('VALOR', 0)):,.0f}"
                     }
                     for _, r in nuevos.iterrows()
                 ]
@@ -2713,6 +3021,7 @@ def vista_gerencia(user):
     df_con = todo["CONSIGNACIONES"]
     df_saldos = todo["SALDOS_ANTERIORES"]
     df_log = todo["TRAZABILIDAD"]
+    df_caja = todo.get("CAJA_MOVIMIENTOS", pd.DataFrame())
 
     t_dash, t_liq, t_rec, t_log = st.tabs([
         "📈 Dashboard Ejecutivo",
@@ -2722,7 +3031,7 @@ def vista_gerencia(user):
     ])
 
     with t_dash:
-        render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log)
+        render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log, df_caja=df_caja, user=user, permitir_editar_caja=False)
 
     with t_liq:
         render_liquidacion_y_matriz(df_users, df_rec, df_con, df_saldos, df_log)
@@ -2812,9 +3121,10 @@ def vista_admin(user):
     df_con = todo["CONSIGNACIONES"]
     df_saldos = todo["SALDOS_ANTERIORES"]
     df_log = todo["TRAZABILIDAD"]
+    df_caja = todo.get("CAJA_MOVIMIENTOS", pd.DataFrame())
 
     with t_dash:
-        render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log)
+        render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log, df_caja=df_caja, user=user, permitir_editar_caja=True)
 
     # --------------------------------------------------------------------------
     # TAB 2: PROCESAR PAGOS (CON CONFIRMACIÓN Y ANTI-DOBLE CLIC)
@@ -2858,6 +3168,16 @@ def vista_admin(user):
                 st.error(f"No se pudo completar la conciliación: {res_c.get('error')}")
 
         st.markdown("---")
+
+        res_caja_pag = calcular_resumen_caja(obtener_quincena(hoy_colombia()), df_caja, df_con)
+        if res_caja_pag["tiene_caja_global"]:
+            estado_cj_ico = "⚠️" if res_caja_pag["saldo_actual"] < 0 else "💼"
+            st.caption(
+                f"{estado_cj_ico} **Caja `{res_caja_pag['quincena']}`:** "
+                f"Disponible **${res_caja_pag['disponible_total']:,.0f}** · "
+                f"Consignado neto **${res_caja_pag['salidas_netas_q']:,.0f}** · "
+                f"**Saldo restante: ${res_caja_pag['saldo_actual']:,.0f}**"
+            )
 
         archivos_buzon, err_buzon_tab = consultar_buzon_drive()
 
@@ -3123,7 +3443,7 @@ def vista_admin(user):
                                     ]
                                     rec_m = df_rec[mask_rec_m]
                                     for _, r in rec_m.iterrows():
-                                        lbl = f"{r['ID_REGISTRO']} | {r['FECHA_RECIBO']} | {r['N_FACTURA']} | ${r['VALOR']}"
+                                        lbl = f"{r['ID_REGISTRO']} | {r['FECHA_RECIBO']} | {r['N_FACTURA']} | ${a_numero(r['VALOR']):,.0f}"
                                         opciones_vinc.append(lbl)
                                         mapa_rec[lbl] = r
 
@@ -3145,7 +3465,7 @@ def vista_admin(user):
                                             ):
                                                 mostrar_soporte_privado(
                                                     r_pv.get("LINK_FOTO_DRIVE", ""),
-                                                    f"Recibo {r_pv['N_FACTURA']} | {r_pv['FECHA_RECIBO']} | ${r_pv['VALOR']}"
+                                                    f"Recibo {r_pv['N_FACTURA']} | {r_pv['FECHA_RECIBO']} | ${a_numero(r_pv['VALOR']):,.0f}"
                                                 )
                                 else:
                                     st.info("ℹ️ Este mensajero no tiene recibos pendientes por pagar. El movimiento se registrará automáticamente como **ANTICIPO GENERAL**.")
