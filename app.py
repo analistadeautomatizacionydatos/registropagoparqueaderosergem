@@ -3586,12 +3586,7 @@ def vista_admin(user):
                 st.info(txt_msg)
             st.session_state.msg_cruce_pagos = None
 
-        c_cr1, c_cr2 = st.columns([2.2, 1])
-        with c_cr1:
-            btn_cruzar_now = st.button("🔄 Cruzar Anticipos Pendientes Ahora", use_container_width=True)
-        with c_cr2:
-            btn_reconciliar_todo = st.button("⚡ Conciliar Saldos (Auto)", use_container_width=True, help="Cruza automáticamente recibos aprobados pendientes usando excedentes de consignaciones y anticipos.")
-        if btn_cruzar_now or btn_reconciliar_todo:
+        if st.button("⚡ Conciliar Saldos y Anticipos (Auto)", use_container_width=True, help="Cruza automáticamente recibos aprobados pendientes usando anticipos y saldos a favor acumulados."):
             with st.spinner("Buscando y cruzando recibos aprobados contra anticipos y saldos a favor..."):
                 res_c = conciliar_anticipos_backend(user["USUARIO"], user["ROL"])
             if res_c.get("ok"):
