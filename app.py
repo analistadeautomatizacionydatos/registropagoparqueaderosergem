@@ -2553,6 +2553,16 @@ def dialogo_confirmar_pago(info, img_bytes, user):
                     for rid in info["ids_rel"]:
                         marcar_recibo_pagado(rid, id_archivado)
 
+                    # Si quedó excedente o es anticipo general, cruzar automáticamente recibos pendientes
+                    if excedente_pago > 0 or not info["ids_rel"]:
+                        conciliar_anticipos_backend(
+                            user["USUARIO"],
+                            user["ROL"],
+                            placa=info["placa_m"],
+                            usuario_titular=info.get("usr_m", ""),
+                            async_bg=True
+                        )
+
                     origen_log = "PAGO_BUZON" if info["file_id_buzon"] else "PAGO_MANUAL"
                     registrar_log(user["USUARIO"], user["ROL"], origen_log, f"Pago {id_pago} | {info['sel_mens_b']} (Usu: {info.get('usr_m', '')}) | ${info['val_tr']:,} | Ref: {ref_tr} | Vinculado: {info['id_reg_rel_str']}", async_bg=True)
 
