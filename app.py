@@ -5,6 +5,7 @@ import json
 import math
 import struct
 import wave
+import time
 import base64
 import hashlib
 import threading
@@ -17,7 +18,7 @@ import requests
 import cv2
 import pytesseract
 from pyzbar.pyzbar import decode as decode_qr
-from PIL import Image
+from PIL import Image, ImageOps
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -39,12 +40,23 @@ def ahora_colombia():
 def hoy_colombia():
     return ahora_colombia().date()
 
-# Sesión HTTP persistente para acelerar llamadas a Google Apps Script y Telegram
-@st.cache_resource
-def get_http_session():
-    return requests.Session()
+# Sesión HTTP thread-safe (una conexión reutilizable por hilo para evitar colisiones)
+_HTTP_LOCAL = threading.local()
 
-HTTP = get_http_session()
+def get_http_session():
+    sess = getattr(_HTTP_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _HTTP_LOCAL.session = sess
+    return sess
+
+class _HttpProxy:
+    def get(self, *args, **kwargs):
+        return get_http_session().get(*args, **kwargs)
+    def post(self, *args, **kwargs):
+        return get_http_session().post(*args, **kwargs)
+
+HTTP = _HttpProxy()
 
 st.markdown("""
     <style>
@@ -250,36 +262,118 @@ def _lista_a_df(filas):
     ]
     return pd.DataFrame(norm_rows, columns=headers)
 
-@st.cache_data(ttl=90, show_spinner=False)
-def cargar_todo():
-    """Carga las 5 hojas principales en 1 sola petición HTTP."""
-    resp = HTTP.get(APPS_SCRIPT_URL, params={"accion": "cargar_todo"}, timeout=30)
-    resp.raise_for_status()
-    data_json = resp.json()
-    if not data_json.get("ok"):
-        raise RuntimeError(data_json.get("error", "Error en cargar_todo"))
+_HOJAS_SISTEMA = (
+    "USUARIOS",
+    "REGISTRO_RECIBOS",
+    "CONSIGNACIONES",
+    "SALDOS_ANTERIORES",
+    "TRAZABILIDAD",
+    "CAJA_MOVIMIENTOS",
+)
+
+def _leer_json_apps_script_get(params, timeout=30, reintentos=2):
+    """Petición GET con reintentos automáticos y backoff ante cortes temporales o cuotas de Google."""
+    ultimo_err = None
+    for intento in range(reintentos + 1):
+        try:
+            resp = HTTP.get(APPS_SCRIPT_URL, params=params, timeout=timeout)
+            resp.raise_for_status()
+            data_json = resp.json()
+            if not isinstance(data_json, dict):
+                raise ValueError("Respuesta inesperada de Apps Script (no es JSON).")
+            if not data_json.get("ok"):
+                raise RuntimeError(str(data_json.get("error", "Error reportado por Apps Script")))
+            return data_json
+        except Exception as e:
+            ultimo_err = e
+            if intento < reintentos:
+                time.sleep(0.6 * (intento + 1))
+    raise ultimo_err
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _cargar_todo_remoto():
+    """Descarga todas las hojas en 1 sola petición HTTP (cacheadas 120s si no hubo errores parciales)."""
+    data_json = _leer_json_apps_script_get({"accion": "cargar_todo"}, timeout=35, reintentos=2)
     paquete = data_json.get("data", {})
-    return {
-        "USUARIOS": _lista_a_df(paquete.get("USUARIOS", [])),
-        "REGISTRO_RECIBOS": _lista_a_df(paquete.get("REGISTRO_RECIBOS", [])),
-        "CONSIGNACIONES": _lista_a_df(paquete.get("CONSIGNACIONES", [])),
-        "SALDOS_ANTERIORES": _lista_a_df(paquete.get("SALDOS_ANTERIORES", [])),
-        "TRAZABILIDAD": _lista_a_df(paquete.get("TRAZABILIDAD", [])),
-        "CAJA_MOVIMIENTOS": _lista_a_df(paquete.get("CAJA_MOVIMIENTOS", [])),
-    }
+    errores_hojas = data_json.get("errores_hojas", {}) or {}
+    datos = {h: _lista_a_df(paquete.get(h, [])) for h in _HOJAS_SISTEMA}
+    return datos, errores_hojas, bool(data_json.get("trazabilidad_recortada", False))
 
-@st.cache_data(ttl=90, show_spinner=False)
+def cargar_todo(mostrar_avisos=True):
+    """Carga todas las hojas con reintentos, recuperación hoja por hoja y respaldo de sesión.
+
+    Evita que un timeout o error temporal de Google Apps Script tumbe la app con RuntimeError redactado.
+    """
+    prev = st.session_state.get("ultimo_todo_ok")
+    avisos = []
+    try:
+        datos, errores_hojas, _ = _cargar_todo_remoto()
+        datos = {k: v for k, v in datos.items()}
+        if errores_hojas:
+            _cargar_todo_remoto.clear()
+            for h_err, msg_err in errores_hojas.items():
+                try:
+                    datos[h_err] = cargar_hoja_sin_cache(h_err, mostrar_error=False, reintentos=1)
+                except Exception:
+                    if prev and h_err in prev:
+                        datos[h_err] = prev[h_err]
+                        avisos.append(f"`{h_err}` usa copia previa ({msg_err})")
+                    else:
+                        datos[h_err] = pd.DataFrame()
+                        avisos.append(f"Error en `{h_err}` ({msg_err})")
+        st.session_state["ultimo_todo_ok"] = datos
+        if mostrar_avisos and avisos:
+            st.warning("⚠️ Conexión parcial con Google Sheets: " + " | ".join(avisos))
+        return datos
+    except Exception as e_batch:
+        # Nivel 2: intentar recuperar hoja por hoja (si falló solo el lote)
+        datos_fb = {}
+        fallos = []
+        for h in _HOJAS_SISTEMA:
+            try:
+                datos_fb[h] = cargar_hoja_sin_cache(h, mostrar_error=False, reintentos=1)
+            except Exception as e_h:
+                if prev and h in prev:
+                    datos_fb[h] = prev[h]
+                else:
+                    datos_fb[h] = pd.DataFrame()
+                fallos.append(f"{h}: {e_h}")
+
+        if not fallos:
+            st.session_state["ultimo_todo_ok"] = datos_fb
+            return datos_fb
+
+        if prev:
+            if mostrar_avisos:
+                st.warning(
+                    "⚠️ Google Sheets devolvió un error temporal (`"
+                    + str(e_batch)[:180]
+                    + "`). Mostrando la última información cargada; pulsa **🔄 Sincronizar Ahora** en unos segundos."
+                )
+            return prev
+
+        if mostrar_avisos:
+            st.error(
+                "⚠️ No se pudo conectar con Google Sheets en este momento.\n\n"
+                f"**Detalle:** `{str(e_batch)[:260]}`\n\n"
+                "Verifica que la implementación de Apps Script esté publicada (URL `/exec` vigente) "
+                "y pulsa **🔄 Sincronizar Ahora** para reintentar."
+            )
+        return datos_fb
+
+@st.cache_data(ttl=120, show_spinner=False)
 def cargar_hoja(nombre_hoja):
-    return cargar_hoja_sin_cache(nombre_hoja)
+    return cargar_hoja_sin_cache(nombre_hoja, mostrar_error=False, reintentos=2)
 
-def cargar_hoja_sin_cache(nombre_hoja):
-    resp = HTTP.get(APPS_SCRIPT_URL, params={"hoja": nombre_hoja}, timeout=30)
-    resp.raise_for_status()
-    data_json = resp.json()
-    if not data_json.get("ok"):
-        st.error(f"Error leyendo {nombre_hoja}: {data_json.get('error')}")
-        return pd.DataFrame()
-    return _lista_a_df(data_json.get("data", []))
+def cargar_hoja_sin_cache(nombre_hoja, mostrar_error=True, reintentos=1):
+    try:
+        data_json = _leer_json_apps_script_get({"hoja": nombre_hoja}, timeout=30, reintentos=reintentos)
+        return _lista_a_df(data_json.get("data", []))
+    except Exception as e:
+        if mostrar_error:
+            st.error(f"Error leyendo `{nombre_hoja}`: {e}")
+            return pd.DataFrame()
+        raise
 
 @st.cache_data(ttl=45, show_spinner=False)
 def consultar_buzon_drive():
@@ -413,8 +507,16 @@ def registrar_log(usuario, rol, evento, detalle, async_bg=True):
     except Exception:
         pass
 
+def limpiar_cache_datos(limpiar_archivos_drive=False):
+    """Limpia solo el caché de hojas/buzón sin borrar OCR, PDF ni vistas previas ya descargadas."""
+    _cargar_todo_remoto.clear()
+    cargar_hoja.clear()
+    consultar_buzon_drive.clear()
+    if limpiar_archivos_drive:
+        obtener_archivo_privado.clear()
+
 def sincronizar_datos():
-    st.cache_data.clear()
+    limpiar_cache_datos(limpiar_archivos_drive=False)
     st.rerun()
 
 def obtener_quincena(fecha_dt):
@@ -1543,11 +1645,132 @@ def analizar_recibo_pdf(pdf_bytes):
 
     return resultado
 
-@st.cache_data(ttl=600, show_spinner=False)
-def analizar_recibo(image_bytes):
-    pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+def preparar_imagen_para_ocr(image_bytes, max_lado=1600):
+    """Corrige rotación EXIF del celular y reduce fotos gigantes para acelerar OCR y QR."""
+    pil_img = Image.open(io.BytesIO(image_bytes))
+    try:
+        pil_img = ImageOps.exif_transpose(pil_img)
+    except Exception:
+        pass
+    pil_img = pil_img.convert("RGB")
+    w, h = pil_img.size
+    if max(w, h) > max_lado:
+        escala = max_lado / float(max(w, h))
+        pil_img = pil_img.resize((max(1, int(w * escala)), max(1, int(h * escala))), Image.LANCZOS)
     img_bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    return img_bgr, gray
+
+def optimizar_imagen_subida(image_bytes, ext="jpg", mime_type="image/jpeg", max_lado=1800, max_bytes=1_200_000):
+    """Endereza fotos con rotación EXIF y comprime capturas muy pesadas (>1.2 MB) para subida rápida."""
+    if str(ext).lower() == "pdf":
+        return image_bytes, ext, mime_type
+    try:
+        pil_raw = Image.open(io.BytesIO(image_bytes))
+        orient = 1
+        try:
+            exif = pil_raw.getexif()
+            if exif:
+                orient = exif.get(274, 1)
+        except Exception:
+            orient = 1
+        w, h = pil_raw.size
+        necesita_ajuste = (orient != 1) or (max(w, h) > max_lado) or (len(image_bytes) > max_bytes)
+        if not necesita_ajuste:
+            return image_bytes, ext, mime_type
+        pil_img = ImageOps.exif_transpose(pil_raw).convert("RGB")
+        w2, h2 = pil_img.size
+        if max(w2, h2) > max_lado:
+            escala = max_lado / float(max(w2, h2))
+            pil_img = pil_img.resize((max(1, int(w2 * escala)), max(1, int(h2 * escala))), Image.LANCZOS)
+        buf = io.BytesIO()
+        pil_img.save(buf, format="JPEG", quality=84, optimize=True)
+        out_bytes = buf.getvalue()
+        if orient != 1 or max(w, h) > max_lado or len(out_bytes) < len(image_bytes):
+            return out_bytes, "jpg", "image/jpeg"
+        return image_bytes, ext, mime_type
+    except Exception:
+        return image_bytes, ext, mime_type
+
+def _extraer_num_factura_ocr(texto):
+    """Detecta prefijos de factura de parqueaderos (VIA, VIK, VID, VIV, FV, FE, FAC) ignorando rangos."""
+    if not texto or not texto.strip():
+        return ""
+    patrones_fac = [
+        r"Factura\s+Electr[óo]nica\s+de\s+Venta\s*(?:No\.?|N°|#)?\s*[:\-\n\r\s]{0,12}([A-Z]{2,5}[-\s]?\d{3,10})\b",
+        r"Factura\s+(?:de\s+Venta|No\.?|N°|#)\s*[:\-\s]*([A-Z]{2,5}[-\s]?\d{3,10})\b",
+        r"\b(VI[ADKV][-\s]?\d{3,10})\b",
+        r"\b((?:FV|FE|FAC)[-\s]?\d{3,10})\b",
+    ]
+    for pat in patrones_fac:
+        for m in re.finditer(pat, texto, re.IGNORECASE):
+            ctx_prev = texto[max(0, m.start() - 10):m.start()].upper()
+            if "DEL " in ctx_prev or " AL " in ctx_prev:
+                continue
+            cand = normalizar_num_factura(m.group(1))
+            if len(cand) >= 4:
+                return cand
+    return ""
+
+def _extraer_valor_total_ocr(texto):
+    """Extrae el valor total de tirillas térmicas tolerando pequeños errores de OCR."""
+    if not texto or not texto.strip():
+        return 0
+    patrones = [
+        r"(?:TOTAL\s+A\s+PAGAR|TOTAL\s+FACTURA|VALOR\s+TOTAL|V\.\s*TOTAL)\s*[:\.\-=;\s]*\$?\s*([\d\.,]+)",
+        r"(?<!SUB)(?<!SUB\s)\bT[O0]TA[L1]\s*[:\.\-=;\s]*\$?\s*([\d\.,]+)",
+    ]
+    for pat in patrones:
+        for m in re.finditer(pat, texto, re.IGNORECASE):
+            val = limpiar_valor_cop(m.group(1))
+            if 500 <= val <= 2_000_000:
+                return val
+    # Respaldo para tirillas tipo Viva cuando la línea inferior TOTAL está descolorida
+    m_rec = re.search(r"Valor\s+Recibido\s*[:\.\s]*\$?\s*([\d\.,]+)", texto, re.IGNORECASE)
+    m_cam = re.search(r"Valor\s+Cambio\s*[:\.\s]*\$?\s*([\d\.,]+)", texto, re.IGNORECASE)
+    if m_rec:
+        v_rec = limpiar_valor_cop(m_rec.group(1))
+        v_cam = limpiar_valor_cop(m_cam.group(1)) if m_cam else 0
+        if 500 <= v_rec <= 2_000_000 and v_cam == 0:
+            return v_rec
+    return 0
+
+def _decodificar_qr_multi(gray):
+    """Intenta leer QR en múltiples variantes de contraste y en recorte inferior ampliado."""
+    h, w = gray.shape
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    gray_clahe = clahe.apply(gray)
+    variantes = [
+        gray,
+        cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1],
+        cv2.adaptiveThreshold(gray_clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 11),
+    ]
+    # Recorte inferior (donde la mayoría de tirillas térmicas DIAN imprimen el QR)
+    zona_inf = gray[int(h * 0.55):, :]
+    if zona_inf.size > 0 and min(zona_inf.shape[:2]) > 60:
+        zona_zoom = cv2.resize(zona_inf, None, fx=1.7, fy=1.7, interpolation=cv2.INTER_CUBIC) if max(zona_inf.shape[:2]) < 1400 else zona_inf
+        variantes.append(zona_zoom)
+        variantes.append(cv2.threshold(clahe.apply(zona_zoom), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1])
+
+    primer_qr = ""
+    for var in variantes:
+        try:
+            qrs = decode_qr(var)
+        except Exception:
+            qrs = []
+        if not qrs:
+            continue
+        for q in sorted(qrs, key=lambda item: len(item.data), reverse=True):
+            txt = q.data.decode("utf-8", errors="ignore")
+            if not primer_qr:
+                primer_qr = txt
+            if re.search(r"(NUMFAC|VALTOLFAC|CUFE|DOCUMENTKEY|DIAN\.GOV\.CO|NITFAC)", txt.upper()):
+                return txt
+    return primer_qr
+
+@st.cache_data(ttl=600, show_spinner=False)
+def analizar_recibo(image_bytes):
+    _, gray = preparar_imagen_para_ocr(image_bytes, max_lado=1600)
 
     resultado = {
         "n_factura": "",
@@ -1559,17 +1782,12 @@ def analizar_recibo(image_bytes):
         "es_transferencia_detectada": False,
         "fecha_dudosa": False,
         "fecha_ocr_cruda": "",
+        "foto_borrosa_aviso": False,
+        "nitidez": 0.0,
         "calidad_ok": False
     }
 
-    qr_texto = ""
-    for variante in [gray, cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]]:
-        qrs = decode_qr(variante)
-        if qrs:
-            qr_mayor = max(qrs, key=lambda q: len(q.data))
-            qr_texto = qr_mayor.data.decode("utf-8", errors="ignore")
-            break
-
+    qr_texto = _decodificar_qr_multi(gray)
     texto = pytesseract.image_to_string(gray, lang="spa+eng", config="--psm 4")
     txt_up = texto.upper()
     qr_up = qr_texto.upper()
@@ -1594,7 +1812,7 @@ def analizar_recibo(image_bytes):
         m_val = re.search(r"ValTolFac[:=]\s*([\d\.]+)", qr_texto, re.IGNORECASE)
         m_cufe = re.search(r"(?:CUFE|documentkey)[:=]\s*([a-fA-F0-9]{40,})", qr_texto, re.IGNORECASE)
 
-        if m_fac: resultado["n_factura"] = m_fac.group(1).strip()
+        if m_fac: resultado["n_factura"] = normalizar_num_factura(m_fac.group(1).strip())
         if m_fec:
             fec_qr, dud_qr, raw_qr = sanear_fecha_ocr(m_fec.group(1).strip())
             resultado["fecha_recibo"] = fec_qr.strftime("%Y-%m-%d")
@@ -1602,38 +1820,62 @@ def analizar_recibo(image_bytes):
             resultado["fecha_ocr_cruda"] = raw_qr
         if m_val: resultado["valor"] = int(float(m_val.group(1)))
         if m_cufe: resultado["cufe"] = m_cufe.group(1).strip()
+
     resultado["placa_recibo"] = extraer_placa_de_texto(texto)
-
-    if not resultado["placa_recibo"]:
-        h, w = gray.shape
-        zona_media = gray[int(h * 0.35):int(h * 0.65), :]
-        zona_zoom = cv2.resize(zona_media, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        texto_zona = pytesseract.image_to_string(clahe.apply(zona_zoom), lang="spa+eng", config="--psm 6")
-        resultado["placa_recibo"] = extraer_placa_de_texto(texto_zona)
-
     if not resultado["n_factura"]:
-        m_vid = re.search(r"\b(VID[\-\s]?\d+)\b", texto, re.IGNORECASE)
-        if m_vid:
-            resultado["n_factura"] = m_vid.group(1).upper().replace(" ", "-")
-
+        resultado["n_factura"] = _extraer_num_factura_ocr(texto)
     if not resultado["qr_detectado"]:
         fec_ocr_s, dud_ocr, raw_ocr = extraer_fecha_recibo_texto(texto)
         resultado["fecha_recibo"] = fec_ocr_s
         resultado["fecha_dudosa"] = dud_ocr
         resultado["fecha_ocr_cruda"] = raw_ocr
-
     if resultado["valor"] == 0:
-        m_tot = re.search(r"TOTAL\s*[:\.\s]*\$?\s*([\d\.,]+)", texto, re.IGNORECASE)
-        if m_tot:
-            resultado["valor"] = limpiar_valor_cop(m_tot.group(1))
+        resultado["valor"] = _extraer_valor_total_ocr(texto)
+
+    # Segunda pasada con contraste CLAHE + enfoque suave solo si falta algún dato clave
+    if resultado["valor"] == 0 or not resultado["n_factura"] or not resultado["placa_recibo"]:
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+        gray_enh = clahe.apply(gray)
+        gray_sharp = cv2.addWeighted(gray_enh, 1.35, cv2.GaussianBlur(gray_enh, (0, 0), 1.4), -0.35, 0)
+        texto_enh = pytesseract.image_to_string(gray_sharp, lang="spa+eng", config="--psm 6")
+        if not resultado["placa_recibo"]:
+            resultado["placa_recibo"] = extraer_placa_de_texto(texto_enh)
+        if not resultado["n_factura"]:
+            resultado["n_factura"] = _extraer_num_factura_ocr(texto_enh)
+        if resultado["valor"] == 0:
+            resultado["valor"] = _extraer_valor_total_ocr(texto_enh)
+        if not resultado["qr_detectado"] and (resultado["fecha_dudosa"] or resultado["fecha_recibo"] == hoy_colombia().strftime("%Y-%m-%d")):
+            fec2, dud2, raw2 = extraer_fecha_recibo_texto(texto_enh)
+            if not dud2 and fec2 != hoy_colombia().strftime("%Y-%m-%d"):
+                resultado["fecha_recibo"] = fec2
+                resultado["fecha_dudosa"] = False
+                resultado["fecha_ocr_cruda"] = ""
+        texto = texto + "\n" + texto_enh
+
+    # Zoom dedicado en franja media si aún no se detecta la placa
+    if not resultado["placa_recibo"]:
+        h, w = gray.shape
+        zona_media = gray[int(h * 0.30):int(h * 0.72), :]
+        if zona_media.size > 0:
+            escala_z = 1.8 if max(zona_media.shape[:2]) < 1400 else 1.2
+            zona_zoom = cv2.resize(zona_media, None, fx=escala_z, fy=escala_z, interpolation=cv2.INTER_CUBIC)
+            clahe_z = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            texto_zona = pytesseract.image_to_string(clahe_z.apply(zona_zoom), lang="spa+eng", config="--psm 6")
+            resultado["placa_recibo"] = extraer_placa_de_texto(texto_zona)
 
     if not resultado["cufe"]:
         m_cufe_txt = re.search(r"\b([a-f0-9]{64,96})\b", texto.replace("\n", "").replace(" ", ""))
         if m_cufe_txt:
             resultado["cufe"] = m_cufe_txt.group(1)
 
-    if resultado["qr_detectado"] or (resultado["valor"] >= 1000 and (resultado["placa_recibo"] or resultado["n_factura"])):
+    try:
+        nitidez = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        resultado["nitidez"] = round(nitidez, 1)
+        resultado["foto_borrosa_aviso"] = bool(nitidez < 50.0 and not resultado["qr_detectado"])
+    except Exception:
+        pass
+
+    if resultado["qr_detectado"] or (resultado["valor"] >= 500 and (resultado["placa_recibo"] or resultado["n_factura"])):
         resultado["calidad_ok"] = True
 
     return resultado
@@ -1783,8 +2025,7 @@ def _parsear_texto_transferencia(texto):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def analizar_comprobante_transferencia(image_bytes):
-    pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    gray = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2GRAY)
+    _, gray = preparar_imagen_para_ocr(image_bytes, max_lado=1600)
     texto = pytesseract.image_to_string(gray, lang="spa+eng", config="--psm 6")
     return _parsear_texto_transferencia(texto)
 
@@ -2054,7 +2295,7 @@ def dialogo_confirmar_recibo(info, img_bytes, user, mensajero_destino=None, es_c
         st.session_state.procesando_recibo = True
         try:
             with st.spinner("Validando duplicados y guardando..."):
-                df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS")
+                df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS", mostrar_error=False, reintentos=2)
                 cufe_limpio = info["cufe_limpio"]
                 fac_limpia = info["fac_limpia"]
 
@@ -2160,7 +2401,7 @@ def dialogo_confirmar_recibo(info, img_bytes, user, mensajero_destino=None, es_c
                         async_bg=True
                     )
 
-                st.cache_data.clear()
+                limpiar_cache_datos()
                 if es_carga_admin:
                     st.session_state.ultimo_recibo_visto = (len(df_rec) + 1, id_reg)
                     st.session_state.ultimo_mensajero_recibo_admin = str(titular["USUARIO"]).upper().strip()
@@ -2222,7 +2463,7 @@ def dialogo_confirmar_pago(info, img_bytes, user):
         st.session_state.procesando_pago = True
         try:
             with st.spinner("Validando referencia y guardando movimiento..."):
-                df_con_fresh = cargar_hoja_sin_cache("CONSIGNACIONES")
+                df_con_fresh = cargar_hoja_sin_cache("CONSIGNACIONES", mostrar_error=False, reintentos=2)
                 ref_tr = info["ref_tr"]
                 dup_ref = False
                 if ref_tr and not df_con_fresh.empty and "OBSERVACIONES" in df_con_fresh.columns:
@@ -2322,7 +2563,7 @@ def dialogo_confirmar_pago(info, img_bytes, user):
                     }
 
                 st.session_state.pago_key += 1
-                st.cache_data.clear()
+                limpiar_cache_datos()
         except Exception as e:
             st.error(f"Error guardando movimiento: {e}")
             st.session_state.procesando_pago = False
@@ -2344,6 +2585,7 @@ for key_def, val_def in [
     ("msg_auditoria", None),
     ("msg_cruce_pagos", None),
     ("msg_caja", None),
+    ("ultimo_todo_ok", None),
     ("caja_form_key", 0),
     ("procesando_caja", False),
     ("ultimo_id_tabla_rec", None),
@@ -2571,7 +2813,7 @@ def render_dashboard_ejecutivo(df_users, df_rec, df_con, df_saldos, df_log, df_c
                                         f"✅ Movimiento registrado en Caja (**{signo_lbl}** en `{q_dest_cj}` · ID `{res_save_cj.get('id_caja', '')}`). El saldo ya quedó actualizado."
                                     )
                                     st.session_state.caja_form_key += 1
-                                    st.cache_data.clear()
+                                    limpiar_cache_datos()
                                     st.session_state.procesando_caja = False
                                     st.rerun()
                             except Exception as e_cj:
@@ -2862,10 +3104,10 @@ def vista_mensajero(user):
         )
 
         if archivo is not None:
-            img_bytes = archivo.getvalue()
+            raw_bytes = archivo.getvalue()
             nombre_up = getattr(archivo, "name", "recibo.jpg") or "recibo.jpg"
-            ext_up = nombre_up.rsplit(".", 1)[-1].lower() if "." in nombre_up else "jpg"
-            es_pdf_up = (ext_up == "pdf")
+            ext_orig = nombre_up.rsplit(".", 1)[-1].lower() if "." in nombre_up else "jpg"
+            es_pdf_up = (ext_orig == "pdf")
             mime_map_up = {
                 "pdf": "application/pdf",
                 "png": "image/png",
@@ -2873,7 +3115,12 @@ def vista_mensajero(user):
                 "jpg": "image/jpeg",
                 "jpeg": "image/jpeg",
             }
-            mime_up = mime_map_up.get(ext_up, "image/jpeg")
+            mime_orig = mime_map_up.get(ext_orig, "image/jpeg")
+            img_bytes, ext_up, mime_up = (
+                (raw_bytes, ext_orig, mime_orig)
+                if es_pdf_up
+                else optimizar_imagen_subida(raw_bytes, ext_orig, mime_orig)
+            )
 
             col_img, col_data = st.columns([1, 1.2])
 
@@ -2888,46 +3135,57 @@ def vista_mensajero(user):
                     st.image(img_bytes, caption="Vista previa del recibo", use_container_width=True)
 
             with col_data:
+                datos_base = {
+                    "n_factura": "",
+                    "fecha_recibo": hoy_colombia().strftime("%Y-%m-%d"),
+                    "valor": 0,
+                    "cufe": "",
+                    "placa_recibo": "",
+                    "qr_detectado": False,
+                    "es_transferencia_detectada": False,
+                    "fecha_dudosa": False,
+                    "fecha_ocr_cruda": "",
+                    "foto_borrosa_aviso": False,
+                    "calidad_ok": False,
+                    "es_pdf": es_pdf_up,
+                    "fuente_lectura": "PDF" if es_pdf_up else "Imagen",
+                    "dependencia_faltante": False,
+                }
                 if es_pdf_up:
                     with st.spinner("Leyendo factura electrónica PDF y validando CUFE DIAN..."):
                         try:
                             datos = analizar_recibo_pdf(img_bytes)
                         except Exception:
-                            datos = {
-                                "n_factura": "",
-                                "fecha_recibo": hoy_colombia().strftime("%Y-%m-%d"),
-                                "valor": 0,
-                                "cufe": "",
-                                "placa_recibo": "",
-                                "qr_detectado": False,
-                                "calidad_ok": False,
-                                "es_pdf": True,
-                                "fuente_lectura": "PDF",
-                                "dependencia_faltante": False,
-                            }
+                            datos = datos_base
                 else:
                     with st.spinner("Analizando QR DIAN y extrayendo datos..."):
-                        datos = analizar_recibo(img_bytes)
+                        try:
+                            datos = analizar_recibo(img_bytes)
+                        except Exception:
+                            datos = datos_base
 
                 if datos.get("es_transferencia_detectada"):
                     st.warning("⚠️ Esta imagen parece un **comprobante de transferencia bancaria o Nequi**, no un recibo de parqueadero. Verifica que estés subiendo la tirilla o factura del parqueadero.")
+
                 if es_pdf_up and datos.get("dependencia_faltante"):
-                    st.error("El servidor aún no tiene instalado el lector de PDF (`pypdf`). Contacta al administrador o sube una captura clara de la factura.")
-                elif not datos["calidad_ok"]:
-                    if es_pdf_up:
-                        st.error("No se pudieron detectar los datos mínimos en este PDF (factura, valor o placa). Asegúrate de subir el PDF original de la factura electrónica.")
-                    else:
-                        st.error("La foto está borrosa o incompleta. No se pudo leer el QR ni los datos mínimos. Por favor tómala de nuevo con mejor luz.")
+                    st.error("El servidor aún no tiene instalado el lector de PDF (`pypdf`). Contacta al administrador o sube una foto clara de la factura.")
                 else:
                     tiene_cufe = bool(str(datos.get("cufe", "")).strip())
                     validado_dian = bool(datos.get("qr_detectado") or (es_pdf_up and tiene_cufe))
 
                     if datos["qr_detectado"]:
-                        st.success("Código QR DIAN leído correctamente.")
+                        st.success("✅ Código QR DIAN leído correctamente.")
                     elif es_pdf_up and tiene_cufe:
                         st.success("✅ Factura Electrónica PDF leída y validada con CUFE DIAN.")
+                    elif datos["calidad_ok"]:
+                        st.warning("⚠️ No se detectó QR ni CUFE DIAN, pero se extrajeron datos. Verifica los campos; se enviará a **REVISIÓN MANUAL**.")
                     else:
-                        st.warning("No se detectó QR ni CUFE DIAN, pero se extrajeron datos. Verifica los campos.")
+                        extra_tip = " (la foto se ve movida o con poca nitidez; si no se leen los números en la vista previa, tómala de nuevo para evitar un rechazo)" if datos.get("foto_borrosa_aviso") else ""
+                        st.warning(
+                            "⚠️ No se pudo leer toda la información automáticamente"
+                            + extra_tip
+                            + ". **Puedes completar los campos manualmente** y el recibo se enviará a **REVISIÓN MANUAL** para que Julieth valide la imagen."
+                        )
 
                     placa_asig = str(user["PLACA_ASIGNADA"]).upper().strip()
                     if datos["placa_recibo"] and re.sub(r"\s+", "", str(datos["placa_recibo"])).upper() != re.sub(r"\s+", "", placa_asig):
@@ -2945,7 +3203,7 @@ def vista_mensajero(user):
                             f"Se dejó `{fecha_def_m.strftime('%Y-%m-%d')}` como referencia; selecciona la fecha real del recibo."
                         )
 
-                    hash_img_m = hashlib.md5(img_bytes).hexdigest()[:8]
+                    hash_img_m = hashlib.md5(raw_bytes).hexdigest()[:8]
                     with st.form(f"confirmar_recibo_{st.session_state.upload_key}_{hash_img_m}"):
                         f_recibo = st.date_input(
                             "Fecha del recibo",
@@ -2954,8 +3212,20 @@ def vista_mensajero(user):
                             max_value=max_f_m,
                             key=f"m_fec_{st.session_state.upload_key}_{hash_img_m}"
                         )
-                        n_fac = st.text_input("Número de Factura / Recibo", value=datos["n_factura"])
-                        placa_leida = re.sub(r"\s+", "", st.text_input("Placa detectada en el recibo", value=datos["placa_recibo"])).upper()
+                        n_fac = st.text_input(
+                            "Número de Factura / Recibo",
+                            value=datos["n_factura"],
+                            placeholder="Ej: VIA40654 o VID63955"
+                        )
+                        placa_leida = re.sub(
+                            r"\s+",
+                            "",
+                            st.text_input(
+                                "Placa detectada en el recibo",
+                                value=datos["placa_recibo"],
+                                placeholder=f"Ej: {placa_asig}"
+                            )
+                        ).upper()
                         valor = st.number_input("Valor Total ($ COP)", min_value=0, step=500, value=int(datos["valor"]))
                         obs = st.text_input("Observaciones (opcional)")
                         enviar = st.form_submit_button("Registrar Recibo", type="primary", use_container_width=True)
@@ -2969,9 +3239,12 @@ def vista_mensajero(user):
                                 if placa_leida != placa_asig:
                                     motivos_rev.append(f"Placa recibo ({placa_leida}) distinta a asignada ({placa_asig})")
                                 if not validado_dian:
-                                    motivos_rev.append(
-                                        "Factura PDF sin CUFE/QR DIAN" if es_pdf_up else "Sin código QR DIAN (extraído por OCR)"
-                                    )
+                                    if es_pdf_up:
+                                        motivos_rev.append("Factura PDF sin CUFE/QR DIAN")
+                                    elif not datos["calidad_ok"]:
+                                        motivos_rev.append("Lectura OCR incompleta (completado manualmente por mensajero)")
+                                    else:
+                                        motivos_rev.append("Sin código QR DIAN (extraído por OCR)")
 
                                 estado_aud = "REVISION MANUAL" if motivos_rev else "APROBADO"
                                 partes_obs = []
@@ -3004,10 +3277,15 @@ def vista_mensajero(user):
                                     user
                                 )
 
+    todo_m = cargar_todo()
+    df_rec_shared = todo_m["REGISTRO_RECIBOS"]
+    df_con_shared = todo_m["CONSIGNACIONES"]
+    df_usr_shared = todo_m["USUARIOS"]
+
     with tab2:
-        df_rec = cargar_hoja("REGISTRO_RECIBOS")
+        df_rec = df_rec_shared
         if not df_rec.empty:
-            df_usr_t2 = cargar_hoja("USUARIOS")
+            df_usr_t2 = df_usr_shared
             idx_u_t2 = construir_indice_usuarios(df_usr_t2)
             usr_u_t2 = str(user["USUARIO"]).strip().upper()
             mask_t2 = [
@@ -3037,9 +3315,9 @@ def vista_mensajero(user):
             st.info("Aún no tienes recibos registrados.")
 
     with tab3:
-        df_con = cargar_hoja("CONSIGNACIONES")
-        df_rec_m = cargar_hoja("REGISTRO_RECIBOS")
-        df_usr_m = cargar_hoja("USUARIOS")
+        df_con = df_con_shared
+        df_rec_m = df_rec_shared
+        df_usr_m = df_usr_shared
         idx_u_m = construir_indice_usuarios(df_usr_m)
         usr_u = str(user["USUARIO"]).upper().strip()
 
@@ -3101,17 +3379,25 @@ def vista_mensajero(user):
 # ==============================================================================
 # FRAGMENTO DE MONITOREO AUTOMÁTICO (PROTEGIDO CONTRA CORTES TEMPORALES)
 # ==============================================================================
-@st.fragment(run_every="90s")
+@st.fragment(run_every="120s")
 def barra_metricas_en_vivo(es_admin_alerta=False):
     try:
-        df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS")
+        df_rec = cargar_hoja_sin_cache("REGISTRO_RECIBOS", mostrar_error=False, reintentos=1)
         buzon, err_buzon = consultar_buzon_drive()
     except Exception:
         st.caption("⏳ Sincronización automática en espera de respuesta de Google Sheets...")
         return
 
-    pend_pago = len(df_rec[df_rec["ESTADO_PAGO"].replace("", "PENDIENTE") == "PENDIENTE"]) if (not df_rec.empty and "ESTADO_PAGO" in df_rec.columns) else len(df_rec)
-    rev_man = len(df_rec[df_rec["ESTADO_AUDITORIA"] == "REVISION MANUAL"]) if (not df_rec.empty and "ESTADO_AUDITORIA" in df_rec.columns) else 0
+    pend_pago = (
+        int((df_rec["ESTADO_PAGO"].fillna("").replace("", "PENDIENTE").astype(str).str.upper().str.strip() == "PENDIENTE").sum())
+        if (not df_rec.empty and "ESTADO_PAGO" in df_rec.columns)
+        else len(df_rec)
+    )
+    rev_man = (
+        int((df_rec["ESTADO_AUDITORIA"].fillna("").astype(str).str.upper().str.strip() == "REVISION MANUAL").sum())
+        if (not df_rec.empty and "ESTADO_AUDITORIA" in df_rec.columns)
+        else 0
+    )
 
     if es_admin_alerta:
         total_r = len(df_rec)
@@ -3134,6 +3420,7 @@ def barra_metricas_en_vivo(es_admin_alerta=False):
                 ]
                 st.session_state.alerta_nonce += 1
                 st.session_state.alerta_escritorio_pendiente = (st.session_state.alerta_nonce, evs)
+                limpiar_cache_datos(limpiar_archivos_drive=False)
                 st.rerun(scope="app")
 
     m1, m2, m3, m4 = st.columns(4)
@@ -3302,7 +3589,7 @@ def vista_admin(user):
                         "success",
                         f"✅ Se cruzaron automáticamente **{cant}** recibo(s): " + " | ".join(res_c.get("detalle", [])) + nota_rev
                     )
-                    st.cache_data.clear()
+                    limpiar_cache_datos()
                     st.rerun()
                 else:
                     st.session_state.msg_cruce_pagos = (
@@ -3753,10 +4040,10 @@ def vista_admin(user):
             )
 
             if archivo_rec_adm is not None:
-                img_bytes_adm = archivo_rec_adm.getvalue()
+                raw_bytes_adm = archivo_rec_adm.getvalue()
                 nombre_orig_adm = archivo_rec_adm.name
-                ext_adm = nombre_orig_adm.rsplit(".", 1)[-1].lower() if "." in nombre_orig_adm else "jpg"
-                es_pdf_adm = (ext_adm == "pdf")
+                ext_orig_adm = nombre_orig_adm.rsplit(".", 1)[-1].lower() if "." in nombre_orig_adm else "jpg"
+                es_pdf_adm = (ext_orig_adm == "pdf")
                 mime_map = {
                     "pdf": "application/pdf",
                     "png": "image/png",
@@ -3764,7 +4051,12 @@ def vista_admin(user):
                     "jpg": "image/jpeg",
                     "jpeg": "image/jpeg",
                 }
-                mime_adm = mime_map.get(ext_adm, "image/jpeg")
+                mime_orig_adm = mime_map.get(ext_orig_adm, "image/jpeg")
+                img_bytes_adm, ext_adm, mime_adm = (
+                    (raw_bytes_adm, ext_orig_adm, mime_orig_adm)
+                    if es_pdf_adm
+                    else optimizar_imagen_subida(raw_bytes_adm, ext_orig_adm, mime_orig_adm)
+                )
 
                 col_img_adm, col_form_adm = st.columns([1, 1.3])
                 with col_img_adm:
@@ -4280,7 +4572,7 @@ def vista_admin(user):
                                         tipo_final,
                                         f"✅ Registro **{id_sel_aud}** actualizado a **{nuevo_est}**." + aviso_extra
                                     )
-                                    st.cache_data.clear()
+                                    limpiar_cache_datos()
                                     st.rerun()
 
     # --------------------------------------------------------------------------
