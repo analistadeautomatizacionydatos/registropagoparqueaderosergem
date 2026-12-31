@@ -2531,6 +2531,11 @@ def dialogo_confirmar_pago(info, img_bytes, user):
                         "url": generar_link_whatsapp(info["cel_m"], msg_wa)
                     }
                 else:
+                    id_rel_guardar = info["id_reg_rel_str"]
+                    excedente_pago = int(info.get("excedente_pago", 0) or 0)
+                    if excedente_pago > 0 and info["ids_rel"] and "SALDO A FAVOR" not in id_rel_guardar.upper():
+                        id_rel_guardar = f"{id_rel_guardar} (Saldo a favor: ${excedente_pago:,.0f})"
+
                     agregar_fila_sheet("CONSIGNACIONES", [
                         id_pago,
                         info["f_tr"].strftime("%Y-%m-%d"),
@@ -2540,7 +2545,7 @@ def dialogo_confirmar_pago(info, img_bytes, user):
                         int(info["val_tr"]),
                         id_archivado,
                         obs_final,
-                        info["id_reg_rel_str"],
+                        id_rel_guardar,
                         str(info.get("usr_m", "")).upper().strip(),
                         tipo_txt
                     ])
@@ -3571,7 +3576,12 @@ def vista_admin(user):
                 st.info(txt_msg)
             st.session_state.msg_cruce_pagos = None
 
-        if st.button("🔄 Cruzar Anticipos Pendientes Ahora", use_container_width=True):
+        c_cr1, c_cr2 = st.columns([2.2, 1])
+        with c_cr1:
+            btn_cruzar_now = st.button("🔄 Cruzar Anticipos Pendientes Ahora", use_container_width=True)
+        with c_cr2:
+            btn_reconciliar_todo = st.button("⚡ Conciliar Saldos (Auto)", use_container_width=True, help="Cruza automáticamente recibos aprobados pendientes usando excedentes de consignaciones y anticipos.")
+        if btn_cruzar_now or btn_reconciliar_todo:
             with st.spinner("Buscando y cruzando recibos aprobados contra anticipos y saldos a favor..."):
                 res_c = conciliar_anticipos_backend(user["USUARIO"], user["ROL"])
             if res_c.get("ok"):
@@ -3584,10 +3594,12 @@ def vista_admin(user):
                     f" Nota: hay **{pend_rev}** recibo(s) en **REVISION MANUAL** pendientes; apruébalos con nota en **🔍 Recibos en la Nube** para cruzarlos."
                     if pend_rev > 0 else ""
                 )
+                omit_list = res_c.get("omitidos", []) or []
+                nota_omit = f" ({len(omit_list)} omitido(s) por placa compartida sin USUARIO)" if omit_list else ""
                 if cant > 0:
                     st.session_state.msg_cruce_pagos = (
                         "success",
-                        f"✅ Se cruzaron automáticamente **{cant}** recibo(s): " + " | ".join(res_c.get("detalle", [])) + nota_rev
+                        f"✅ Se cruzaron automáticamente **{cant}** recibo(s): " + " | ".join(res_c.get("detalle", [])) + nota_rev + nota_omit
                     )
                     limpiar_cache_datos()
                     st.rerun()
@@ -3977,6 +3989,7 @@ def vista_admin(user):
                                         "obs_tr": obs_tr,
                                         "ids_rel": ids_rel,
                                         "id_reg_rel_str": id_reg_rel_str,
+                                        "excedente_pago": max(0, int(val_tr) - int(total_recibos_sel)) if ((not es_reintegro) and sel_vincs) else 0,
                                         "detalle_wa": detalle_wa,
                                         "nombre_orig": nombre_orig,
                                         "file_id_buzon": file_id_buzon,
